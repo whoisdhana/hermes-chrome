@@ -153,7 +153,8 @@ class Hub:
         # Every paired browser can be connected at once: device id -> {ws, info}.
         self.conns: dict[str, dict] = {}
         self.current: str | None = None  # default browser: the one the agent (or a side-panel chat) used last
-        self.pending: dict[int, tuple[asyncio.Future, str]] = {}
+        self.pending: dict[int, tuple[asyncio.Future, str, web.WebSocketResponse]] = {}
+        self._unconfirmed: set[str] | None = None  # devices with work from a retired socket or previous owner
         self.seq = 0
         self.codes: dict[str, float] = {}
         self.pair_failures: list[float] = []  # times of recent wrong codes
@@ -257,9 +258,11 @@ class Hub:
         self._save_devices(devices)
         return {"deviceId": device_id, "deviceKey": key}
 
-    def _check_device(self, device_id: str, key: str) -> bool:
-        dev = self._devices().get(device_id or "")
-        return bool(dev) and hmac.compare_digest(dev["key_sha256"], _hash(key or ""))
+    def _check_device(self, device_id: str | None, key: str | None) -> bool:
+        if not isinstance(device_id, str) or not isinstance(key, str):
+            return False
+        dev = self._devices().get(device_id)
+        return bool(dev) and hmac.compare_digest(dev["key_sha256"], _hash(key))
 
     def _touch(self, device_id: str, name: str | None = None, browser: str | None = None) -> str | None:
         """Record a connect. The extension's device name wins, unless the user renamed this browser from chat while it
@@ -345,6 +348,8 @@ class Hub:
             msg = json.loads(first.data) if first.type == WSMsgType.TEXT and not too_big else {}
         except Exception:
             msg = {}
+        if not isinstance(msg, dict):
+            msg = {}
         if msg.get("type") == "pair":
             res = self._redeem(msg.get("code", ""), msg.get("deviceName", ""))
             if isinstance(res, dict):
@@ -360,36 +365,52 @@ class Hub:
             return ws
 
         did = msg["deviceId"]
-        if did in self.conns:  # the same browser reconnecting: its new socket wins; other browsers are untouched
-            await self.conns[did]["ws"].close(code=4000, message=b"replaced by a newer connection")
-        self.conns[did] = {"ws": ws, "info": {"browser": msg.get("browser"), "version": msg.get("version")}}
-        adopted = self._touch(did, msg.get("deviceName"), msg.get("browser"))
-        if self.current not in self.conns:
-            self.current = did
-        log.info("hermes-chrome: browser connected: %s (%s %s)", self._name(did), msg.get("browser"), msg.get("version"))
-        await ws.send_json({"type": "welcome", "agentName": self.agent_name, "profile": self.profile, "pluginVersion": PLUGIN_VERSION,
-                            "intentCheck": True, "pluginUpdate": self.remote_update})
-        if adopted:  # renamed from chat while this browser was away
-            await ws.send_json({"type": "set_name", "name": adopted})
+        old = self.conns.get(did)
+        self.conns[did] = {"ws": ws, "info": {"browser": msg.get("browser"), "version": msg.get("version"),
+                                             "tabLockVersion": msg.get("tabLockVersion")}}
+        if old:  # retire the old socket's work before yielding; a late close cannot affect the new socket
+            self._retire_browser_socket(did, old["ws"])
+            asyncio.create_task(old["ws"].close(code=4000, message=b"replaced by a newer connection"))
         try:
+            adopted = self._touch(did, msg.get("deviceName"), msg.get("browser"))
+            if self.current not in self.conns:
+                self.current = did
+            log.info("hermes-chrome: browser connected: %s (%s %s)", self._name(did), msg.get("browser"), msg.get("version"))
+            await ws.send_json({"type": "welcome", "agentName": self.agent_name, "profile": self.profile, "pluginVersion": PLUGIN_VERSION,
+                                "intentCheck": True, "pluginUpdate": self.remote_update, "tabLock": self._tab_scope(did)})
+            if adopted:  # renamed from chat while this browser was away
+                await ws.send_json({"type": "set_name", "name": adopted})
             async for m in ws:
+                if self.conns.get(did, {}).get("ws") is not ws:
+                    break
                 if m.type != WSMsgType.TEXT:
                     continue
                 try:
                     data = json.loads(m.data)
                 except ValueError:
                     continue
+                if not isinstance(data, dict):
+                    continue
                 kind = data.get("type")
                 if kind == "ping":
                     await ws.send_json({"type": "pong"})
+                elif kind == "tab_lock":
+                    await self._change_tab_lock(did, ws, data)
+                elif kind == "tab_lock_idle" and msg.get("tabLockVersion") == 1:
+                    self._confirm_prior_browser_work(did)
                 elif kind == "intent_check":
                     asyncio.ensure_future(self._intent_reply(ws, data))
                 elif kind == "update_plugin":
                     asyncio.ensure_future(self._update_plugin(ws, data.get("id")))
                 elif kind == "chat":
+                    lock = self._tab_lock()
+                    if lock and (lock["device"] != did or msg.get("tabLockVersion") != 1):
+                        await ws.send_json({"type": "chat_event", "chatId": data.get("chatId"), "kind": "error",
+                                            "message": "Hermes is locked to a tab in another browser or needs the updated extension."})
+                        continue
                     self.current = did  # a side-panel chat works in the browser it came from
                     task = asyncio.ensure_future(chat.run(self, ws, data))
-                    task.hc_device = did
+                    setattr(task, "hc_socket", ws)
                     self.chats[data["chatId"]] = task
                 elif kind == "chat_cancel":
                     task = self.chats.get(data.get("chatId"))
@@ -411,9 +432,14 @@ class Hub:
                         log.info("hermes-chrome: saved recorded workflow %s", folder.name)
                     except Exception as e:
                         await ws.send_json({"type": "skill_saved", "id": data.get("id"), "ok": False, "error": str(e)})
-                elif "id" in data:
-                    fut, _ = self.pending.pop(data["id"], (None, None))
-                    if fut and not fut.done():
+                elif kind is None and type(data.get("id")) is int:
+                    pending = self.pending.get(data["id"])
+                    if not pending or pending[2] is not ws:
+                        continue
+                    fut, _, _ = self.pending.pop(data["id"])
+                    if did not in self._unconfirmed_devices() and not self._has_pending(did):
+                        self._save_drain_confirmation(did)
+                    if not fut.done():
                         if data.get("error"):
                             fut.set_exception(RuntimeError(data["error"]))
                         else:
@@ -421,15 +447,8 @@ class Hub:
         finally:
             if self.conns.get(did, {}).get("ws") is ws:
                 del self.conns[did]
+                self._retire_browser_socket(did, ws)
                 log.info("hermes-chrome: browser disconnected: %s", self._name(did))
-                for seq, (fut, dev) in list(self.pending.items()):
-                    if dev == did:
-                        self.pending.pop(seq)
-                        if not fut.done():
-                            fut.set_exception(BrowserUnavailable(f'{self.offline_message} ("{self._name(did)}" disconnected)'))
-                for task in list(self.chats.values()):  # its chat turns have nowhere to stream to
-                    if getattr(task, "hc_device", None) == did:
-                        task.cancel()
                 if self.current == did:
                     self.current = next(iter(self.conns), None)
         return ws
@@ -453,7 +472,7 @@ class Hub:
                 await ws.send_json({**reply, "ok": False, "error": str(e)})
 
     async def _rpc_handler(self, request):
-        if request.remote not in ("127.0.0.1", "::1") or via_proxy(request):
+        if request.remote not in ("127.0.0.1", "::1") or via_proxy(request) or "Origin" in request.headers:
             return web.Response(status=403)
         if not hmac.compare_digest(request.headers.get("X-HC-Secret", ""), self._secret()):
             return web.json_response({"profile": self.profile}, status=401)  # loopback only: lets a client name the clash
@@ -473,6 +492,12 @@ class Hub:
             elif method == "__request":
                 self.request = (str(params.get("text") or "")[:4000], time.time())
                 result = True
+            elif method == "__unlock":
+                result = await self._unlock()
+            elif method == "__recover_tab_lock":
+                if params.get("browser_stopped") is not True:
+                    return web.json_response({"error": "Confirm the affected browser(s) have completely stopped before using recovery."}, status=400)
+                result = await self._unlock(browser_stopped=True)
             else:
                 result = await self._call(method, params, float(body.get("timeout", 60)))
             return web.json_response({"result": result})
@@ -488,6 +513,120 @@ class Hub:
 
     def _name(self, did: str | None) -> str:
         return self._devices().get(did or "", {}).get("name") or (did or "")
+
+    def _tab_lock(self) -> dict | None:
+        return self.ctx.state.get("tab_lock")
+
+    def _unconfirmed_devices(self) -> set[str]:
+        if self._unconfirmed is None:
+            devices = self.ctx.state.get("tab_lock_drain", default=[])
+            if not isinstance(devices, list) or any(not isinstance(did, str) or not did for did in devices):
+                raise RuntimeError("Invalid browser drain state.")
+            self._unconfirmed = set(devices)
+        return self._unconfirmed
+
+    def _has_pending(self, did: str) -> bool:
+        return any(device == did for _, device, _ in self.pending.values())
+
+    def _save_drain(self, *, adding: str | None = None) -> None:
+        devices = self._unconfirmed_devices() | {did for _, did, _ in self.pending.values()}
+        if adding is not None:
+            devices.add(adding)
+        self.ctx.state.set("tab_lock_drain", sorted(devices))
+
+    def _save_drain_confirmation(self, did: str) -> None:
+        try:
+            self._save_drain()
+        except (OSError, RuntimeError, ValueError):
+            self._unconfirmed_devices().add(did)  # fail closed if the confirmation could not be persisted
+            log.exception("hermes-chrome: could not save browser drain confirmation")
+
+    def _confirm_prior_browser_work(self, did: str) -> None:
+        # Idle frames have no call watermark. Only clear work from previous sockets: an idle frame
+        # could have crossed a still-unprocessed call we've just sent on this socket.
+        if did in self._unconfirmed_devices():
+            self._unconfirmed_devices().remove(did)
+            if not self._has_pending(did):
+                self._save_drain_confirmation(did)
+
+    def _retire_browser_socket(self, did: str, ws) -> None:
+        for seq, (fut, _, socket) in list(self.pending.items()):
+            if socket is ws:
+                self._unconfirmed_devices().add(did)
+                del self.pending[seq]
+                if not fut.done():
+                    fut.set_exception(BrowserUnavailable(f'{self.offline_message} ("{self._name(did)}" disconnected)'))
+        for task in list(self.chats.values()):  # its chat turns have nowhere to stream to
+            if getattr(task, "hc_socket", None) is ws:
+                task.cancel()
+
+    def _tab_drain_error(self) -> str | None:
+        if self.pending:
+            return "Browser work is running or awaiting confirmation. Try again when it finishes, or reconnect the affected browser if no result arrives."
+        if self._unconfirmed_devices():
+            names = ", ".join(sorted(f'"{self._name(did)}"' for did in self._unconfirmed_devices()))
+            return f"Browser work may still be running in {names}. Reconnect the affected browser(s) to confirm idle, or stop them and use local recovery."
+        return None
+
+    def _tab_scope(self, did: str) -> dict | None:
+        lock = self._tab_lock()
+        if not lock:
+            return None
+        return {"token": lock["token"]} if lock["device"] == did else {"other": self._name(lock["device"])}
+
+    async def _broadcast_tab_lock(self, request_ws=None, request_id=None) -> None:
+        messages = [c["ws"].send_json({"type": "tab_lock", "scope": self._tab_scope(did),
+                    **({"requestId": request_id} if c["ws"] is request_ws else {})})
+                    for did, c in self.conns.items() if not c["ws"].closed and c["info"].get("tabLockVersion") == 1]
+        await asyncio.gather(*messages, return_exceptions=True)
+
+    async def _change_tab_lock(self, did, ws, data) -> None:
+        lock, token = self._tab_lock(), data.get("token")
+        error = None
+        if self.conns[did]["info"].get("tabLockVersion") != 1 or "token" not in data or "expected" not in data:
+            error = "Unsupported tab lock request."
+        elif lock and lock["device"] != did:
+            error = f'Hermes is locked to a tab in "{self._name(lock["device"])}".'
+        elif data["expected"] != (lock["token"] if lock else None):
+            error = "The tab lock changed. Check its current state and try again."
+        elif token is None and not lock:
+            error = "No tab is locked."
+        elif token is not None and (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f-]{36}", token)):
+            error = "Invalid tab lock ID."
+        elif token is not None and lock:
+            error = "Unlock the current tab first."
+        elif (drain_error := self._tab_drain_error()) is not None:
+            error = drain_error
+        else:
+            try:
+                self.ctx.state.set("tab_lock", {"device": did, "token": token} if token is not None else None)
+            except (OSError, RuntimeError, ValueError):
+                error = "Could not save the tab lock."
+        if error:
+            await ws.send_json({"type": "tab_lock", "requestId": data.get("requestId"),
+                                "scope": self._tab_scope(did), "error": error})
+        else:
+            await self._broadcast_tab_lock(ws, data.get("requestId"))
+
+    async def _unlock(self, *, browser_stopped: bool = False) -> str:
+        lock = self._tab_lock()
+        unconfirmed = self._unconfirmed_devices()
+        recovered = False
+        if browser_stopped:
+            affected = unconfirmed | ({lock["device"]} if lock else set())
+            if self.pending or affected.intersection(self.conns):
+                return "Recovery refused: completely stop the affected browser(s) and wait for them to disconnect first."
+            if unconfirmed:
+                self.ctx.state.set("tab_lock_drain", [])
+                unconfirmed.clear()
+                recovered = True
+        elif error := self._tab_drain_error():
+            return error
+        if not lock:
+            return "Cleared unconfirmed browser work. No tab is locked." if recovered else "No tab is locked."
+        self.ctx.state.set("tab_lock", None)
+        await self._broadcast_tab_lock()
+        return "Unlocked the Hermes Chrome tab."
 
     def _pick(self, browser: str | None) -> str:
         """Device id for a call: the named browser, else the current default, else any connected one."""
@@ -505,18 +644,37 @@ class Hub:
 
     async def _call(self, method: str, params: dict, timeout: float):
         params = dict(params)
-        did = self._pick(params.pop("browser", None))
+        browser = params.pop("browser", None)
+        lock = self._tab_lock()
+        if lock:
+            did = lock["device"]
+            conn = self.conns.get(did)
+            if not conn or conn["ws"].closed or conn["info"].get("tabLockVersion") != 1:
+                raise RuntimeError('The locked tab is unavailable. Reconnect its browser or use /chrome unlock.')
+            if browser and self._pick(browser) != did:
+                raise RuntimeError(f'Hermes is locked to a tab in "{self._name(did)}". Unlock it to use another browser.')
+        else:
+            did = self._pick(browser)
         self.current = did
         self.seq += 1
         seq = self.seq
-        fut = self.loop.create_future()
-        self.pending[seq] = (fut, did)
-        await self.conns[did]["ws"].send_json({"id": seq, "method": method, "params": params})
+        ws = self.conns[did]["ws"]
+        payload = json.dumps({"id": seq, "method": method, "params": params, "tabLock": lock["token"] if lock else None})
+        # Record before dispatch, so an owner restart cannot mistake in-flight work for an idle browser.
+        if did not in self._unconfirmed_devices() and not self._has_pending(did):
+            self._save_drain(adding=did)
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[seq] = (fut, did, ws)
         try:
+            await ws.send_str(payload)
             return await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:
-            self.pending.pop(seq, None)
             raise RuntimeError(f"{method} timed out after {int(timeout)} s")
+        finally:
+            if not fut.done():
+                fut.cancel()  # settle the caller, not the browser-work ledger
+            elif not fut.cancelled():
+                fut.exception()  # the socket may have failed before we could await the future
 
     # ------------------------------------------------------------------ self-update (asked for by a paired browser)
     def _hermes(self) -> list[str]:
@@ -632,11 +790,15 @@ class Hub:
     def status(self) -> dict:
         self.ready.wait(5)
         if self.owner:
+            lock = self._tab_lock()
+            current_id = lock["device"] if lock else self.current
             browsers = [{"name": self._name(d), "id": d, "chrome": c["info"].get("browser"), "extension": c["info"].get("version"),
-                         "default": d == self.current}
+                         "default": d == current_id}
                         for d, c in self.conns.items() if not c["ws"].closed]
-            current = self._name(self.current) if self.current in self.conns else None
+            current = self._name(current_id) if current_id in self.conns else None
+            scope = {"state": "unavailable", "browser": self._name(lock["device"])} if lock else {"state": "off"}
             return {"connected": bool(browsers), "device": current, "browsers": browsers, "address": self.address,
+                    "tabLock": scope,
                     "devices": [{"id": d, "name": v["name"], "last_seen": v["last_seen"], "browser": v.get("browser"),
                                  "online": d in self.conns and not self.conns[d]["ws"].closed} for d, v in self._devices().items()]}
         try:
@@ -649,6 +811,14 @@ class Hub:
         if self.owner:
             return asyncio.run_coroutine_threadsafe(self._async(self._new_code), self.loop).result(5)
         return self._rpc({"method": "__pair"}, 5)
+
+    def unlock(self, *, browser_stopped: bool = False) -> str:
+        self.ready.wait(5)
+        if self.owner and self.loop:
+            return asyncio.run_coroutine_threadsafe(self._unlock(browser_stopped=browser_stopped), self.loop).result(5)
+        if browser_stopped:
+            return self._rpc({"method": "__recover_tab_lock", "params": {"browser_stopped": True}}, 5)
+        return self._rpc({"method": "__unlock"}, 5)
 
     def rename(self, who: str, new: str) -> str | None:
         self.ready.wait(5)

@@ -114,6 +114,23 @@
     .bar { display: flex; align-items: center; gap: 4px; }
     .chip { height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border-radius: 999px; font-size: 12.5px; color: var(--muted); position: relative; }
     .chip:hover { background: var(--hover); color: var(--text); }
+    .tab-work { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 4px 9px;
+      margin-bottom: 7px; padding: 8px 11px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+    .tab-work:hover { background: var(--hover); }
+    .tab-work[data-active="true"] { border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); }
+    .tab-work > svg { width: 16px; height: 16px; color: var(--muted); }
+    .tab-work[data-active="true"] > svg { color: var(--accent); }
+    #tabLock { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-column: 2 / -1; align-items: center;
+      gap: 9px; min-height: 20px; padding: 0; text-align: left; font-size: 12.5px; font-weight: 600; }
+    #tabLock:disabled { cursor: default; }
+    .tab-switch { display: grid; align-items: center; width: 26px; height: 15px; padding: 2px; border-radius: 999px;
+      border: 1px solid var(--line); background: var(--raised); }
+    .tab-switch::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+    #tabLock[aria-pressed="true"] .tab-switch { background: var(--accent); border-color: var(--accent); }
+    #tabLock[aria-pressed="true"] .tab-switch::before { justify-self: end; background: var(--accent-ink); }
+    #tabLockStatus { grid-column: 2 / -1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-size: 12px; line-height: 1.3; color: var(--muted); }
+    #tabLockStatus[data-error="true"] { white-space: normal; color: var(--err); }
     #plusBtn { width: 30px; padding: 0; justify-content: center; }
     #tabChip input { position: absolute; opacity: 0; pointer-events: none; }
     #tabChip .sw { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid currentColor; }
@@ -204,6 +221,11 @@
       <button class="mi" id="cmds" role="menuitem" type="button"><svg viewBox="0 0 24 24"><path d="m15 4-6 16"/></svg>Commands and skills<small>/</small></button>
     </div>
     <input id="file" type="file" multiple hidden>
+    <div class="tab-work" id="tabWork">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 9h16M8 7h.01"/></svg>
+      <button id="tabLock" type="button" aria-pressed="false" aria-describedby="tabLockStatus" disabled>Make Hermes work on this tab<span class="tab-switch" aria-hidden="true"></span></button>
+      <span id="tabLockStatus" role="status"></span>
+    </div>
     <div class="box">
       <div id="atts"></div>
       <textarea id="input" rows="1" placeholder="Ask your agent…"></textarea>

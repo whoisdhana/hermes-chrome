@@ -136,9 +136,19 @@ def make_handler(hub, tool: str, method: str | None):
         try:
             if tool == "chrome_status":
                 st = hub.status()
-                if not st.get("connected"):
+                lock = st.get("tabLock", {})
+                if not st.get("connected") and lock.get("state", "off") == "off":
                     return hub.offline_message
-                st["tabs"] = (hub.call("tabs_list", {"browser": args.get("browser")}, 15) or {}).get("tabs", [])
+                try:
+                    scoped = hub.call("tabs_list", {"browser": args.get("browser")}, 15) or {}
+                except (BrowserUnavailable, RuntimeError) as e:
+                    if lock.get("state", "off") == "off":
+                        raise
+                    scoped = {}
+                    st["tabLock"] = {**lock, "message": str(e)}
+                st["tabs"] = scoped.get("tabs", [])
+                if scoped.get("tabLock"):
+                    st["tabLock"] = {**lock, **scoped["tabLock"]}
                 st["recorded_workflows"] = recordings.names()
                 return json.dumps(st)
             if tool == "chrome_replay":

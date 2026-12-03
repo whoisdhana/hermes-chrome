@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 
 from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
 
 ROOT = Path(__file__).resolve().parents[1]
 # The repo root is the plugin package (that is how `hermes plugins install` lays it out); load it as hermes_chrome.
@@ -99,12 +100,12 @@ class FakeExtension:
                 await ws.send_json({"type": "pair", "code": code, "deviceName": "Test Chrome"})
                 return json.loads((await ws.receive()).data)
 
-    async def connect(self, device_id, key, name=None):
+    async def connect(self, device_id, key, name=None, **capabilities):
         self.closed_code = None
         self.session = ClientSession()
         self.ws = await self.session.ws_connect(f"http://127.0.0.1:{self.port}/ext")
         await self.ws.send_json({"type": "hello", "deviceId": device_id, "deviceKey": key, "browser": "Chrome/1", "version": "t",
-                                 "deviceName": name})
+                                 "deviceName": name, **capabilities})
         first = await self.ws.receive()
         if first.type != 1:  # not TEXT: server closed us
             self.closed_code = self.ws.close_code
@@ -115,7 +116,7 @@ class FakeExtension:
     async def _loop(self):
         async for m in self.ws:
             data = json.loads(m.data)
-            if data.get("type") in ("chat_event", "chat_meta", "skill_saved", "recordings", "recording_run", "intent_result", "set_name", "plugin_update"):
+            if data.get("type") in ("chat_event", "chat_meta", "skill_saved", "recordings", "recording_run", "intent_result", "set_name", "plugin_update", "tab_lock"):
                 self.events.append(data)
             elif "id" in data:
                 self.calls.append(data)
@@ -482,6 +483,188 @@ class DevicesTest(unittest.TestCase):
         self.assertIn("not seen for over 30 days", cmd("devices"))
         self.assertIn("Forgot 1 browser", cmd("prune 30"))
         self.assertEqual(list(ctx.state.get("devices")), [pa["deviceId"]])
+
+
+class TabLockTest(unittest.TestCase):
+    def test_locked_browser_wins_without_falling_back_when_offline(self):
+        port = 18803
+        ctx = FakeCtx(tempfile.mkdtemp(), {"port": port, "advertise_host": "127.0.0.1"})
+        plugin.register(ctx)
+        hub = ctx.tools["chrome_open"].__closure__[0].cell_contents
+        self.assertTrue(wait_for(lambda: hub.owner))
+        code = lambda: next(l for l in ctx.commands["chrome"]("pair").splitlines() if l.startswith("HC-"))
+        a, b = FakeExtension(port), FakeExtension(port)
+        pa, pb = a.run(a.pair(code())), b.run(b.pair(code()))
+        a.run(a.connect(pa["deviceId"], pa["deviceKey"], "Browser A", tabLockVersion=1))
+        b.run(b.connect(pb["deviceId"], pb["deviceKey"], "Browser B", tabLockVersion=1))
+        text = ctx.tools["chrome_text"]
+        try:
+            self.assertEqual(text({"browser": "Browser B"}), "did get_text")
+            nonce = "01234567-89ab-4def-8123-456789abcdef"
+            a.run(a.send({"type": "tab_lock_idle"}))
+            a.run(a.send({"type": "tab_lock", "requestId": "r1", "token": nonce, "expected": None}))
+            self.assertTrue(wait_for(lambda: any(e.get("requestId") == "r1" for e in a.events), 3),
+                            "the extension must receive a lock acknowledgment")
+            self.assertEqual(text({}), "did get_text")
+            self.assertEqual(a.calls[-1]["tabLock"], nonce)
+            self.assertIn("locked", text({"browser": "Browser B"}).lower())
+            b.run(b.send({"type": "chat", "chatId": "outside"}))
+            self.assertTrue(wait_for(lambda: any(e.get("chatId") == "outside" and e.get("kind") == "error"
+                                                 for e in b.events), 3))
+            a.run(a.close())
+            self.assertTrue(wait_for(lambda: pa["deviceId"] not in hub.conns))
+            self.assertIn("locked tab", text({}).lower())
+            self.assertEqual(json.loads(ctx.tools["chrome_status"]({}))["tabLock"]["state"], "unavailable")
+            self.assertIn("unlocked", ctx.commands["chrome"]("unlock").lower())
+            self.assertEqual(text({}), "did get_text")
+        finally:
+            if a.ws is not None and not a.ws.closed:
+                a.run(a.close())
+            b.run(b.close())
+
+
+class TabLockDrainTest(unittest.IsolatedAsyncioTestCase):
+    A = "01234567-89ab-4def-8123-456789abcdef"
+    B = "11234567-89ab-4def-8123-456789abcdef"
+
+    async def asyncSetUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.ctx = FakeCtx(folder, {})
+        self.session = await self.enterAsyncContext(ClientSession())
+        await self.start_relay()
+
+    async def start_relay(self):
+        self.hub = hub_mod.Hub(self.ctx, port=0, advertise_host="127.0.0.1",
+                               offline_message="Browser disconnected", agent_name="Test")
+        self.hub.loop = asyncio.get_running_loop()
+        app = web.Application()
+        app.router.add_get("/ext", self.hub._ext)
+        app.router.add_post("/rpc", self.hub._rpc_handler)
+        self.server = await self.enterAsyncContext(TestServer(app))
+
+    async def browser(self, name, credentials=None, *, version: int | None = 1):
+        credentials = credentials or self.hub._redeem(self.hub._new_code(), name)
+        ws = await self.session.ws_connect(self.server.make_url("/ext"))
+        self.addAsyncCleanup(ws.close)
+        await ws.send_json({"type": "hello", **credentials, **({"tabLockVersion": version} if version is not None else {})})
+        welcome = await ws.receive_json(timeout=2)
+        self.assertEqual(welcome["type"], "welcome")
+        return ws, credentials
+
+    async def lock(self, ws, token, expected):
+        await ws.send_json({"type": "tab_lock", "requestId": "lock", "token": token, "expected": expected})
+        while True:
+            frame = await ws.receive_json(timeout=2)
+            if frame.get("requestId") == "lock":
+                return frame
+
+    async def sync(self, ws):
+        await ws.send_json({"type": "ping"})
+        self.assertEqual((await ws.receive_json(timeout=2))["type"], "pong")
+
+    async def call(self, ws, name, timeout: float = 1):
+        task = asyncio.create_task(self.hub._call("get_text", {"browser": name}, timeout))
+        async def finish():
+            await asyncio.gather(task, return_exceptions=True)
+        self.addAsyncCleanup(finish)
+        while True:
+            frame = await ws.receive_json(timeout=2)
+            if frame.get("method") == "get_text":
+                return task, frame
+
+    async def test_timeout_fences_acquire_until_matching_result(self):
+        a, _ = await self.browser("A")
+        b, _ = await self.browser("B")
+        task, frame = await self.call(b, "B", timeout=0.03)
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            await task
+        await b.send_json({"type": "tab_lock_idle"})  # may be the welcome idle, crossed by the call
+        await self.sync(b)
+        await a.send_json({"id": frame["id"], "result": "wrong browser"})
+        self.assertIn("running", (await self.lock(a, self.A, None)).get("error", ""))
+        await b.send_json({"id": frame["id"], "result": "done"})
+        await self.sync(b)
+        self.assertEqual((await self.lock(a, self.A, None))["scope"], {"token": self.A})
+
+    async def test_replacement_fences_acquire_until_affected_device_confirms_idle(self):
+        a, _ = await self.browser("A")
+        b, credentials = await self.browser("B", version=None)
+        task, frame = await self.call(b, "B")
+        replacement, _ = await self.browser("B", credentials)
+        with self.assertRaises(hub_mod.BrowserUnavailable):
+            await task
+        await replacement.send_json({"id": frame["id"], "result": "not the dispatch socket"})
+        await self.sync(replacement)
+        await a.send_json({"type": "tab_lock_idle"})
+        self.assertIn('"B"', (await self.lock(a, self.A, None)).get("error", ""))
+        await replacement.send_json({"type": "tab_lock_idle"})
+        await self.sync(replacement)
+        self.assertEqual((await self.lock(a, self.A, None))["scope"], {"token": self.A})
+
+    async def test_timeout_fences_both_release_paths_until_matching_error(self):
+        a, _ = await self.browser("A")
+        self.assertEqual((await self.lock(a, self.A, None))["scope"], {"token": self.A})
+        task, frame = await self.call(a, "A", timeout=0.03)
+        self.assertEqual(frame["tabLock"], self.A)
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            await task
+        self.assertIn("running", await self.hub._unlock())
+        self.assertIn("running", (await self.lock(a, None, self.A)).get("error", ""))
+        await a.send_json({"id": frame["id"], "error": "Stopped (remote work finished)"})
+        self.assertIsNone((await self.lock(a, None, self.A))["scope"])
+
+    async def test_restart_preserves_unconfirmed_locked_call(self):
+        a, credentials = await self.browser("A")
+        self.assertEqual((await self.lock(a, self.A, None))["scope"], {"token": self.A})
+        task, _ = await self.call(a, "A")
+        await a.close()
+        with self.assertRaises(hub_mod.BrowserUnavailable):
+            await task
+        await self.server.close()
+        await self.start_relay()
+        a, _ = await self.browser("A", credentials)
+        self.assertIn('"A"', (await self.lock(a, None, self.A)).get("error", ""))
+        await a.send_json({"type": "tab_lock_idle"})
+        self.assertIsNone((await self.lock(a, None, self.A))["scope"])
+
+    async def test_release_requires_current_expected_token(self):
+        a, _ = await self.browser("A")
+        self.assertEqual((await self.lock(a, self.A, None))["scope"], {"token": self.A})
+        self.assertIsNone((await self.lock(a, None, self.A))["scope"])
+        self.assertEqual((await self.lock(a, self.B, None))["scope"], {"token": self.B})
+        stale = await self.lock(a, None, self.A)
+        self.assertIn("changed", stale.get("error", ""))
+        self.assertEqual(stale["scope"], {"token": self.B})
+        await a.send_json({"type": "tab_lock", "requestId": "missing-expected", "token": None})
+        missing = await a.receive_json(timeout=2)
+        self.assertIn("Unsupported", missing.get("error", ""))
+        self.assertEqual(missing["scope"], {"token": self.B})
+
+    async def test_local_recovery_requires_attestation_and_disconnection(self):
+        a, _ = await self.browser("A")
+        await self.lock(a, self.A, None)
+        secret = self.hub._secret()
+
+        async def recover(stopped, headers):
+            async with self.session.post(self.server.make_url("/rpc"), headers=headers, json={
+                "method": "__recover_tab_lock", "params": {"browser_stopped": stopped}
+            }) as response:
+                return response.status, await response.text()
+
+        self.assertEqual((await recover(True, {}))[0], 401)
+        headers = {"X-HC-Secret": secret}
+        self.assertEqual((await recover(True, {**headers, "X-Forwarded-For": "203.0.113.1"}))[0], 403)
+        self.assertIn("Confirm", (await recover(False, headers))[1])
+        self.assertEqual(self.hub._tab_lock(), {"device": next(iter(self.hub.conns)), "token": self.A})
+        task, _ = await self.call(a, "A")
+        self.assertIn("Recovery refused", (await recover(True, headers))[1])
+        await a.close()
+        with self.assertRaises(hub_mod.BrowserUnavailable):
+            await task
+        self.assertIn("running", await self.hub._unlock())
+        self.assertIn("Unlocked", (await recover(True, headers))[1])
+        self.assertIsNone(self.hub._tab_lock())
+        self.assertEqual(self.ctx.state.get("tab_lock_drain"), [])
 
 
 class PortClashTest(unittest.TestCase):

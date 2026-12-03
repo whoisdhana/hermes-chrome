@@ -142,6 +142,32 @@
       <style>
         :host { all: initial; }
         * { box-sizing: border-box; font-family: ui-sans-serif, -apple-system, "Segoe UI", sans-serif; }
+        .work-glow { position: fixed; inset: 0; overflow: hidden; border-radius: 8px; pointer-events: none; opacity: 0;
+          background:
+            radial-gradient(ellipse at left top, rgb(109 73 255 / .44), transparent 72%) top left / min(38vw, 440px) 105px no-repeat,
+            radial-gradient(ellipse at right bottom, rgb(255 96 129 / .38), transparent 72%) bottom right / min(38vw, 440px) 105px no-repeat;
+          box-shadow: inset 0 0 0 2px rgb(165 118 255 / .87), inset 0 0 24px 4px rgb(120 73 222 / .68), inset 0 0 66px 4px rgb(176 69 179 / .30);
+          transition: opacity 240ms ease-out; }
+        .work-glow.on { opacity: 1; transition-duration: 150ms; }
+        .work-glow.instant { transition: none; }
+        /* Keep the luminous rim still and move two soft highlights, not the whole viewport layer. */
+        .work-glow::before, .work-glow::after { content: ''; position: absolute; left: 0; width: 44%; height: 42px;
+          opacity: 0; animation: work-sweep 2.65s linear infinite paused; }
+        .work-glow::before { top: 0;
+          background: radial-gradient(ellipse 50% 100% at 50% 0%, rgb(226 214 255 / .98), rgb(166 104 255 / .76) 42%, transparent 100%); }
+        .work-glow::after { bottom: 0; animation-direction: reverse;
+          background: radial-gradient(ellipse 50% 100% at 50% 100%, rgb(255 199 163 / .98), rgb(250 105 152 / .80) 40%, transparent 100%); }
+        .work-glow.on::before, .work-glow.on::after { animation-play-state: running; }
+        @keyframes work-sweep {
+          0%   { transform: translateX(-58%); opacity: 0; }
+          13%  { opacity: 1; }
+          86%  { opacity: 1; }
+          100% { transform: translateX(187%); opacity: 0; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .work-glow, .work-glow.on { transition: none; }
+          .work-glow::before, .work-glow::after { animation: none; }
+        }
         .cursor { position: fixed; left: 0; top: 0; width: 22px; height: 22px; opacity: 0; transition: opacity .35s; will-change: transform; }
         .cursor.on { opacity: 1; }
         .cursor.yield { opacity: 0; transition: opacity .15s; }
@@ -196,6 +222,7 @@
         .handoff .skip { color: #A8A29E; }
         .handoff button:focus-visible { outline: 2px solid #E9A58F; outline-offset: 2px; }
       </style>
+      <div class="work-glow" aria-hidden="true"></div>
       <div class="cursor"><svg class="arrow" viewBox="0 0 26 26"><path d="M3 2.5 L3 20 L8 15.5 L11.2 22.5 L14.3 21.1 L11.2 14.3 L18 14.3 Z"
         fill="#35302A" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round"/></svg><svg class="beam" viewBox="0 0 22 22"><path
         d="M8 3.5 Q11 3.5 11 6 Q11 3.5 14 3.5 M11 6 L11 16 M8 18.5 Q11 18.5 11 16 Q11 18.5 14 18.5" fill="none" stroke="#FFFFFF" stroke-width="3.2"
@@ -208,6 +235,7 @@
     document.documentElement.appendChild(host);
     ui = {
       root,
+      workGlow: root.querySelector('.work-glow'),
       cursor: root.querySelector('.cursor'),
       plan: root.querySelector('.plan'),
     };
@@ -218,6 +246,34 @@
     pos = saved || { x: innerWidth / 2, y: innerHeight - 80 };
     place(pos.x, pos.y);
     return ui;
+  }
+
+  let workGlowTimer, workGlowUntil = 0;
+  function setWorkGlow({ until = 0, immediate = false } = {}) {
+    clearTimeout(workGlowTimer);
+    workGlowUntil = until;
+    const remaining = until - Date.now();
+    const layer = remaining > 0 ? overlay().workGlow : ui?.workGlow;
+    if (!layer) return;
+    layer.classList.toggle('instant', immediate);
+    layer.classList.toggle('on', remaining > 0);
+    if (remaining > 0) workGlowTimer = setTimeout(setWorkGlow, remaining);
+  }
+  addEventListener('pagehide', () => setWorkGlow({ immediate: true }));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && workGlowUntil && workGlowUntil <= Date.now()) setWorkGlow({ immediate: true });
+  });
+
+  // Two frame callbacks let the hidden state reach a rendered frame before Chrome captures it.
+  function afterPaint() {
+    if (document.hidden) return false;
+    return new Promise((resolve) => {
+      const deadline = setTimeout(() => resolve(false), 250);
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        clearTimeout(deadline);
+        resolve(!document.hidden);
+      }));
+    });
   }
 
   let pos = { x: 0, y: 0 };
@@ -577,6 +633,7 @@
       document.head?.appendChild(link);
     },
     hud(state) { overlay(); renderHud(state); watching = !!state.active && !state.paused && !state.recording; if (!watching) tookOver = false; },
+    workGlow(args) { setWorkGlow(args); return args.render ? afterPaint() : true; },
     acting({ on }) { actingDepth = Math.max(0, actingDepth + (on ? 1 : -1)); acting = actingDepth > 0; }, // nested/overlapping actions
     resetTakeover() { tookOver = false; },
     reading() { readingSweep(); },
@@ -622,7 +679,10 @@
     viewport() { active(); return { w: innerWidth, h: innerHeight }; },
     scrollInfo() { return `scrolled ${Math.round(scrollX)},${Math.round(scrollY)} of ${document.documentElement.scrollWidth}x${document.documentElement.scrollHeight}`; },
 
-    overlayVisible({ on }) { overlay(); host.style.display = on ? '' : 'none'; },
+    overlayVisible({ on, render }) {
+      if (host?.isConnected) host.style.display = on ? '' : 'none';
+      return render ? afterPaint() : true;
+    },
 
     handoff({ message, timeoutSec = 600 }) {
       const u = overlay();

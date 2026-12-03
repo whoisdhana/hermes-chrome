@@ -54,35 +54,56 @@ async function connect() {
   if (ws && ws.readyState <= 1) return;
   const s = await settings();
   if (!s.enabled || !s.deviceKey) { setBadge('off'); return; }
+  if (ws && ws.readyState <= 1) return;
+  clearWorkGlows();
   const sock = new WebSocket(serverUrl(s)); // credentials go in the hello frame, never the URL
   ws = sock;
+  relayReady = false;
   sock.onopen = () => {
     backoff = 1000;
     sock.send(JSON.stringify({ type: 'hello', deviceId: s.deviceId, deviceKey: s.deviceKey, deviceName: s.deviceName || defaultDeviceName(),
-      version: chrome.runtime.getManifest().version, browser: CHROME }));
+      version: chrome.runtime.getManifest().version, browser: CHROME, tabLockVersion: 1 }));
     clearInterval(pingTimer);
     pingTimer = setInterval(() => sock.readyState === 1 && sock.send(JSON.stringify({ type: 'ping' })), 20_000);
   };
-  sock.onmessage = (e) => {
+  sock.onmessage = async (e) => {
+    if (ws !== sock) return;
     let m;
     try { m = JSON.parse(e.data); } catch { return; }
     if (m.type === 'set_name' && m.name) { chrome.storage.local.set({ deviceName: String(m.name).slice(0, 60) }); return; } // renamed from chat
     if (m.type === 'intent_result') { intentWaiters.get(m.id)?.(m); intentWaiters.delete(m.id); return; }
     if (m.type === 'plugin_update') { pluginUpdateWaiters.get(m.id)?.(m); pluginUpdateWaiters.delete(m.id); return; }
     if (m.type === 'welcome') {
+      tabLockSupported = Object.hasOwn(m, 'tabLock');
+      const { hcTabLockMarker } = tabLockSupported ? {} : await chrome.storage.local.get('hcTabLockMarker');
+      if (ws !== sock) return;
+      relayReady = true;
+      if (tabLockSupported) applyTabScope(m.tabLock ?? null);
+      else if (hcTabLockMarker || tabScope) {
+        applyTabScope({ other: 'an incompatible relay' }, { error: 'Update the Hermes relay to restore or release the tab lock.' });
+      } else applyTabScope(null);
+      announceIdle();
       canCheck = !!m.intentCheck;
       canUpdatePlugin = !!m.pluginUpdate;
       const updateNote = versionNote(m.pluginVersion);
       chrome.storage.local.set({ agentName: m.agentName || 'Hermes', pairError: '', updateNote }).then(() => setBadge('on'));
     }
+    else if (m.type === 'tab_lock') applyTabScope(m.scope, m);
     else if (m.type === 'chat_event' || m.type === 'chat_meta') chatEvent(m);
     else if (m.type === 'skill_saved') skillSaved(m);
     else if (m.type === 'recordings' || m.type === 'recording_run') toPanels(m); // before the id check: these carry ids too
     else if (m.id) handle(m);
   };
   sock.onclose = (e) => {
+    if (ws && ws !== sock) return;
     clearInterval(pingTimer);
     if (ws === sock) ws = null;
+    relayReady = false;
+    clearWorkGlows();
+    tabLockSupported = false;
+    clearTimeout(lockRequest?.timer);
+    lockRequest = null;
+    sendTabLockStatus();
     // Replies in flight are lost with the socket: end those chats instead of leaving them "working".
     for (const [chatId, port] of chatPorts) {
       try { port.postMessage({ type: 'chat_event', chatId, kind: 'error', message: 'The connection to Hermes dropped before the reply arrived. Please ask again.' }); } catch {}
@@ -213,11 +234,30 @@ async function checkUpdater() {
     return { installed: false, error: /not found/i.test(why) ? '' : why };
   }
 }
+let extensionReloadPending = false;
+async function reserveExtensionReload() {
+  if (extensionReloadPending) return false;
+  extensionReloadPending = true;
+  const [{ hcLockedGroup }, { hcTabLockMarker }] = await Promise.all([
+    chrome.storage.session.get('hcLockedGroup'), chrome.storage.local.get('hcTabLockMarker'),
+  ]).catch(() => [{}, { hcTabLockMarker: true }]);
+  if (hcLockedGroup || hcTabLockMarker || tabScope?.token || lockRequest || groupingRevision !== null) {
+    extensionReloadPending = false;
+    return false;
+  }
+  return true;
+}
+const RELEASE_BEFORE_RELOAD = 'Release this tab before reloading or updating the extension.';
+
 async function runUpdate() {
+  if (!(await reserveExtensionReload())) return { ok: false, error: RELEASE_BEFORE_RELOAD };
   let r;
   try { r = await chrome.runtime.sendNativeMessage(UPDATER, { cmd: 'update' }); }
-  catch (e) { return { ok: false, error: `The update helper is not available (${e.message}).` }; }
-  if (!r?.ok) return { ok: false, error: r?.error || 'The update helper did not answer.' };
+  catch (e) { r = { ok: false, error: `The update helper is not available (${e.message}).` }; }
+  if (!r?.ok) {
+    extensionReloadPending = false;
+    return { ok: false, error: r?.error || 'The update helper did not answer.' };
+  }
   setTimeout(() => chrome.runtime.reload(), 400); // let the reply reach the page first
   return r;
 }
@@ -227,6 +267,7 @@ chrome.runtime.onInstalled.addListener(() => { chrome.alarms.create('keepalive',
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'keepalive') connect(); });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !['host', 'port', 'deviceKey', 'deviceName', 'enabled'].some((k) => k in changes)) return;
+  clearWorkGlows();
   ws?.close();
   ws = null;
   connect();
@@ -253,6 +294,7 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
 });
 
 async function stopAgent() {
+  clearWorkGlows();
   await chrome.storage.local.set({ enabled: false });
   ws?.close();
   for (const tabId of attached) chrome.debugger.detach({ tabId }).catch(() => {});
@@ -265,6 +307,14 @@ chrome.runtime.onMessage.addListener((msg, _s, sendResponse) => {
   if (msg?.popup === 'pair') { pair(msg.code).then(sendResponse); return true; }
   if (msg?.popup === 'updaterStatus') { checkUpdater().then((r) => sendResponse({ ...r, setup: UPDATER_SETUP })); return true; }
   if (msg?.popup === 'runUpdate') { runUpdate().then(sendResponse); return true; }
+  if (msg?.popup === 'reloadExtension') {
+    reserveExtensionReload().then((reserved) => {
+      if (!reserved) { sendResponse({ ok: false, error: RELEASE_BEFORE_RELOAD }); return; }
+      sendResponse({ ok: true });
+      setTimeout(() => chrome.runtime.reload(), 100);
+    });
+    return true;
+  }
   if (msg?.popup === 'pluginUpdateStatus') { sendResponse({ available: canUpdatePlugin && ws?.readyState === 1 }); return; }
   if (msg?.popup === 'runPluginUpdate') { updatePlugin().then(sendResponse); return true; }
   if (msg?.popup === 'unpair') {
@@ -277,24 +327,210 @@ chrome.runtime.onMessage.addListener((msg, _s, sendResponse) => {
 // ------------------------------------------------------------ tab group
 let lastTabId = null;
 
+// The relay owns the profile-wide restriction. A browser-session record binds it to a tab ID.
+let relayReady = false, tabLockSupported = false, tabScope = null, lockRequest = null, previousTabId = null;
+let scopeRevision = 0;
+let lockGrouping = Promise.resolve();
+let groupingRevision = null;
+const replacedTabIds = new Map();
+let pendingTabShare = null;
+const LOCK_UNAVAILABLE = 'The locked tab is unavailable. Unlock it and select a tab again.';
+const LOCK_ONLY = 'Hermes is locked to one tab. Unlock it to use a different tab or this action.';
+
+function applyTabScope(scope, response) {
+  let changed = false;
+  if (tabLockSupported) chrome.storage.local.set({ hcTabLockMarker: !!scope }).catch(() => {});
+  if (scope?.token !== tabScope?.token || scope?.other !== tabScope?.other) {
+    changed = true;
+    scopeRevision++;
+    clearWorkGlows();
+    if (!tabScope) previousTabId = lastTabId;
+    tabScope = scope;
+    lastTabId = scope ? null : previousTabId;
+    onceHosts.clear(); checkedHosts.clear(); typedSince.clear();
+    newRun();
+  }
+  if (lockRequest && response?.requestId === lockRequest.id) {
+    clearTimeout(lockRequest.timer);
+    lockRequest = null;
+  }
+  if (changed || !response) {
+    const revision = scopeRevision;
+    groupingRevision = revision;
+    lockGrouping = lockGrouping.then(async () => {
+      let error = response?.error;
+      try { await syncLockedTabGroup(revision); }
+      catch { error = 'Could not update the Hermes tab group.'; }
+      if (revision === scopeRevision) {
+        groupingRevision = null;
+        await sendTabLockStatus(error);
+      }
+    }).catch(() => {});
+  } else sendTabLockStatus(response?.error);
+}
+
+async function eligibleTab(tab) {
+  return !!tab && /^https?:/.test(tab.url || '') && !PROTECTED.test(tab.url) && !(await hostBlocked(tab.url));
+}
+
+async function lockedTab() {
+  const token = tabScope?.token;
+  if (!token) return null;
+  const { hcTabLock } = await chrome.storage.session.get('hcTabLock');
+  if (hcTabLock?.token !== token || replacedTabIds.has(hcTabLock.tabId)) return null;
+  const tab = await chrome.tabs.get(hcTabLock.tabId).catch(() => null);
+  return await eligibleTab(tab) && !certErrors.has(tab.id) && tabScope?.token === token ? tab : null;
+}
+
+async function sendTabLockStatus(error) {
+  const revision = scopeRevision;
+  const tab = await lockedTab();
+  if (revision !== scopeRevision) return;
+  toPanels({ type: 'tab_lock', supported: tabLockSupported, connected: ws?.readyState === 1,
+    pending: !!lockRequest || groupingRevision === revision, state: tab ? 'locked' : tabScope ? 'unavailable' : 'off',
+    revision, other: tabScope?.other, title: tab?.title || tab?.url, error });
+}
+
+async function toggleTabLock({ operation, revision: expectedRevision, tabId, windowId, url }) {
+  if (extensionReloadPending) return sendTabLockStatus('Wait for the extension to finish reloading.');
+  if (!relayReady || !tabLockSupported || ws?.readyState !== 1) return sendTabLockStatus('Connect to a Hermes relay that supports tab locking.');
+  if (lockRequest || groupingRevision !== null || pendingTabShare !== null || busy || rec) return sendTabLockStatus('Stop recording or wait for browser work to finish before changing the lock.');
+  if (tabScope?.other) return sendTabLockStatus(`Unlock the tab in ${tabScope.other} first.`);
+  const expected = tabScope?.token ?? null;
+  if (expectedRevision !== scopeRevision || operation !== (expected ? 'release' : 'acquire')) {
+    return sendTabLockStatus('The tab lock changed. Check its status and try again.');
+  }
+  const socket = ws, id = crypto.randomUUID(), revision = scopeRevision;
+  lockRequest = { id };
+  clearWorkGlows();
+  let markerWritten = false;
+  const checkSelection = async () => {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (tab?.windowId !== windowId || !tab.active || tab.url !== url || (tab.pendingUrl && tab.pendingUrl !== url)) {
+      throw new Error('The selected tab changed. Try again.');
+    }
+    refuseCertError(tab.id);
+    return tab;
+  };
+  try {
+    let token = null;
+    if (operation === 'acquire') {
+      if (!Number.isInteger(tabId) || !Number.isInteger(windowId)) throw new Error('Could not identify the selected tab.');
+      const tab = await checkSelection();
+      if (!(await eligibleTab(tab))) throw new Error('Select an eligible website tab to lock.');
+      token = crypto.randomUUID();
+      await chrome.storage.session.set({ hcTabLock: { tabId: tab.id, token } });
+      // A lost acknowledgment or a downgraded relay must not widen access.
+      await chrome.storage.local.set({ hcTabLockMarker: true });
+      markerWritten = true;
+      await checkSelection();
+    }
+    if (socket !== ws || socket.readyState !== 1 || revision !== scopeRevision) throw new Error('The connection or tab lock changed. Try again.');
+    lockRequest.timer = setTimeout(() => {
+      if (lockRequest?.id !== id) return;
+      lockRequest = null;
+      socket.close(); // recover the relay's authoritative state on reconnect
+      sendTabLockStatus('No lock confirmation from Hermes. Reconnecting.');
+    }, 5000);
+    socket.send(JSON.stringify({ type: 'tab_lock', requestId: id, token, expected }));
+    sendTabLockStatus();
+  } catch (e) {
+    if (lockRequest?.id === id) {
+      if (markerWritten && socket === ws && revision === scopeRevision && !tabScope) {
+        await chrome.storage.local.set({ hcTabLockMarker: false }).catch(() => {});
+      }
+      lockRequest = null;
+    }
+    sendTabLockStatus(e.message);
+  }
+}
+
+function tabLockChanged(tabId, changedUrl) {
+  if (!tabScope?.token) return;
+  chrome.storage.session.get('hcTabLock').then(async ({ hcTabLock }) => {
+    if (hcTabLock?.tabId !== tabId || hcTabLock.token !== tabScope?.token) return;
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!(await eligibleTab(tab)) || (changedUrl && !(await eligibleTab({ url: changedUrl }))) || certErrors.has(tabId)) {
+      if (hcTabLock.token === tabScope?.token && !lockRequest) await chrome.storage.session.remove('hcTabLock');
+    }
+    sendTabLockStatus();
+  }).catch(() => {});
+}
+chrome.tabs.onRemoved.addListener((id) => tabLockChanged(id));
+function onTabReplaced(added, removed) {
+  replacedTabIds.set(removed, added); // fence access immediately, before awaiting storage
+  tabLockChanged(removed);
+  lockGrouping = lockGrouping.then(async () => {
+    const { hcLockedGroup } = await chrome.storage.session.get('hcLockedGroup');
+    if (hcLockedGroup) {
+      const tabId = replacementOf(hcLockedGroup.tabId);
+      if (tabId !== hcLockedGroup.tabId) await chrome.storage.session.set({ hcLockedGroup: { ...hcLockedGroup, tabId } });
+    }
+  }).catch(() => {});
+}
+chrome.tabs.onReplaced.addListener(onTabReplaced);
+
+function replacementOf(tabId) {
+  while (replacedTabIds.has(tabId)) tabId = replacedTabIds.get(tabId);
+  return tabId;
+}
+
 async function groupId() {
   const { hcGroupId } = await chrome.storage.session.get('hcGroupId');
   if (hcGroupId == null) return null;
   try { await chrome.tabGroups.get(hcGroupId); return hcGroupId; } catch { return null; }
 }
 
-async function addToGroup(tabId) {
+async function addToGroup(tabId, stillAllowed = () => true) {
   const s = await settings();
   let gid = await groupId();
+  if (!stillAllowed()) return null;
   if (gid != null) await chrome.tabs.group({ groupId: gid, tabIds: [tabId] });
   else {
     gid = await chrome.tabs.group({ tabIds: [tabId] });
     await chrome.storage.session.set({ hcGroupId: gid });
     await chrome.tabGroups.update(gid, { title: `⏳ ${s.agentName}`, color: s.groupColor });
   }
+  return gid;
+}
+
+async function restoreTabGroup(tab, destination, previousGroup) {
+  if (!tab || tab.groupId !== destination) return;
+  const original = previousGroup < 0 ? null : await chrome.tabGroups.get(previousGroup).catch(() => null);
+  if (original?.windowId === tab.windowId) await chrome.tabs.group({ groupId: previousGroup, tabIds: [tab.id] });
+  else await chrome.tabs.ungroup([tab.id]);
+}
+
+// Group membership is a visual affordance, not a second grant. Remember tabs added solely
+// by the lock so unlocking doesn't accidentally leave them accessible to ordinary tools.
+async function syncLockedTabGroup(revision) {
+  if (revision !== scopeRevision) return;
+  const { hcLockedGroup } = await chrome.storage.session.get('hcLockedGroup');
+  if (revision !== scopeRevision) return;
+  const token = tabScope?.token;
+  if (hcLockedGroup && hcLockedGroup.token !== token) {
+    const { previousGroup } = hcLockedGroup;
+    const gid = await groupId();
+    let tabId;
+    do {
+      tabId = replacementOf(hcLockedGroup.tabId);
+      const existing = await chrome.tabs.get(tabId).catch(() => null);
+      if (gid != null) await restoreTabGroup(existing, gid, previousGroup);
+    } while (tabId !== replacementOf(hcLockedGroup.tabId));
+    await chrome.storage.session.remove('hcLockedGroup');
+  }
+  if (!token || revision !== scopeRevision) return;
+  const tab = await lockedTab();
+  const gid = await groupId();
+  if (!tab || revision !== scopeRevision || tab.groupId === gid) return;
+  if (hcLockedGroup?.token !== token) {
+    await chrome.storage.session.set({ hcLockedGroup: { token, tabId: tab.id, previousGroup: tab.groupId } });
+  }
+  await addToGroup(tab.id, () => revision === scopeRevision);
 }
 
 async function setGroupStatus(icon) {
+  if (tabScope?.other || lockRequest) return;
   const gid = await groupId();
   if (gid == null) return;
   const s = await settings();
@@ -304,8 +540,11 @@ async function setGroupStatus(icon) {
 }
 
 async function agentTabs() {
-  const gid = await groupId();
-  return gid == null ? [] : chrome.tabs.query({ groupId: gid });
+  const [gid, { hcLockedGroup }] = await Promise.all([groupId(), chrome.storage.session.get('hcLockedGroup')]);
+  if (gid == null) return [];
+  const tabs = await chrome.tabs.query({ groupId: gid });
+  const excluded = replacementOf(hcLockedGroup?.tabId);
+  return tabs.filter((tab) => tab.id !== excluded && tab.id !== replacementOf(pendingTabShare?.tabId));
 }
 
 // List entries may be typed as "PayPal.com", "https://paypal.com/", "*.paypal.com" or Unicode; compare them as
@@ -324,7 +563,7 @@ function hostIn(list, url) {
 
 // A redirect or a click can land the agent's own tab on a blocked site after the checks ran: leave at once.
 chrome.webNavigation.onCommitted.addListener(async ({ tabId, frameId, url }) => {
-  if (frameId !== 0 || !(await hostBlocked(url)) || !(await tabSets()).own.has(tabId)) return;
+  if (frameId !== 0 || tabScope || !(await hostBlocked(url)) || !(await tabSets()).own.has(tabId)) return;
   chrome.tabs.update(tabId, { url: 'about:blank' }).catch(() => {});
   logActivity(tabId, 'blocked', `Left ${hostOf(url)} (a blocked site)`);
 });
@@ -342,7 +581,10 @@ function refuseUnsafeUrl(url) {
 // Certificate (TLS) warnings: the agent must never click through them.
 const certErrors = new Map(); // tabId -> net error
 chrome.webNavigation.onErrorOccurred.addListener(({ tabId, frameId, error }) => {
-  if (frameId === 0 && /ERR_(CERT|SSL)_|ERR_BAD_SSL/.test(error)) certErrors.set(tabId, error);
+  if (frameId === 0 && /ERR_(CERT|SSL)_|ERR_BAD_SSL/.test(error)) {
+    certErrors.set(tabId, error);
+    tabLockChanged(tabId);
+  }
 });
 chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId }) => { if (frameId === 0) certErrors.delete(tabId); });
 chrome.tabs.onRemoved.addListener((id) => certErrors.delete(id));
@@ -352,6 +594,13 @@ function refuseCertError(tabId) {
 }
 
 async function resolveTab(tabId) {
+  if (tabScope) {
+    const tab = await lockedTab();
+    if (!tab) throw new Error(LOCK_UNAVAILABLE);
+    if (tabId != null && tabId !== tab.id) throw new Error(LOCK_ONLY);
+    lastTabId = tab.id;
+    return tab;
+  }
   const id = tabId ?? lastTabId;
   if (id == null) throw new Error('No agent tab is open. Use tab_open first.');
   const tabs = await agentTabs();
@@ -363,7 +612,11 @@ async function resolveTab(tabId) {
   return tab;
 }
 
-chrome.tabs.onRemoved.addListener((id) => { if (id === lastTabId) lastTabId = null; attached.delete(id); forgetTab(id); });
+chrome.tabs.onRemoved.addListener((id) => { if (id === lastTabId) lastTabId = null; clearWorkGlow(id); attached.delete(id); forgetTab(id); });
+chrome.tabs.onReplaced.addListener((_added, removed) => clearWorkGlow(removed));
+chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, documentId }) => {
+  if (frameId === 0 && workGlows.get(tabId)?.documentId !== documentId) clearWorkGlow(tabId);
+});
 
 // ------------------------------------------------------------ which tabs the agent opened
 // own: tabs the agent created (safe to reuse for the next page). extra: opened with newTab for parallel
@@ -404,16 +657,19 @@ function waitForLoad(tabId, timeoutMs = 30_000) {
 }
 
 // ------------------------------------------------------------ page + CDP helpers
-async function page(tabId, fn, args = {}) {
-  const send = () => chrome.tabs.sendMessage(tabId, { hc: 1, fn, args });
+async function page(tabId, fn, args = {}, documentId) {
+  if (tabScope) await resolveTab(tabId);
+  const send = () => chrome.tabs.sendMessage(tabId, { hc: 1, fn, args }, documentId ? { documentId } : undefined);
   let res;
   try {
     res = await send();
   } catch {
+    if (documentId) throw new Error('The approved page changed before the action. Read it again.');
     // Content script missing (tab predates install, or page just navigated): inject and retry once.
     await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
     const s = await settings();
     await chrome.tabs.sendMessage(tabId, { hc: 1, fn: 'configure', args: { name: s.agentName } });
+    refreshWorkGlow(tabId);
     res = await send();
   }
   if (!res) throw new Error('Page did not respond (it may have navigated). Try again.');
@@ -424,12 +680,32 @@ const pageQuiet = (tabId, fn, args) => page(tabId, fn, args).catch(() => {});
 
 const attached = new Set();
 chrome.debugger.onDetach.addListener(({ tabId }) => attached.delete(tabId));
-async function cdp(tabId, method, params = {}) {
+async function cdp(tabId, method, params = {}, guard) {
+  if (tabScope) await resolveTab(tabId);
   if (!attached.has(tabId)) {
     await chrome.debugger.attach({ tabId }, '1.3');
     attached.add(tabId);
   }
+  if (tabScope) await resolveTab(tabId);
+  if (guard) await guard.check();
   return chrome.debugger.sendCommand({ tabId }, method, params);
+}
+
+// Approvals are for the original document, not just a numeric tab ID that can navigate.
+async function approvedDocument(tab) {
+  if (!tabScope) return null;
+  const { id: tabId, url } = tab, socket = ws, revision = scopeRevision;
+  const frame = () => chrome.webNavigation.getFrame({ tabId, frameId: 0 }).catch(() => null);
+  const documentId = (await frame())?.documentId;
+  const check = async () => {
+    const live = await frame();
+    if (!documentId || live?.documentId !== documentId || live.url !== url || live.documentLifecycle !== 'active'
+        || socket !== ws || revision !== scopeRevision) {
+      throw new Error('The approved page changed before the action. Read it again.');
+    }
+  };
+  await check();
+  return { documentId, check };
 }
 
 // ------------------------------------------------------------ human pace
@@ -482,13 +758,13 @@ async function pointAt(tabId, x, y, ref, size) {
 }
 
 // Typing comes in bursts of a few keys with short gaps, a little longer between words and after punctuation.
-async function typeHuman(tabId, text) {
+async function typeHuman(tabId, text, guard) {
   let burst = 0, burstLen = Math.round(rand(3, 7));
   for (const ch of text) {
-    if (ch === '\n') await pressKey(tabId, 'Enter');
+    if (ch === '\n') await pressKey(tabId, 'Enter', guard);
     else {
-      await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch, unmodifiedText: ch });
-      await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
+      await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch, unmodifiedText: ch }, guard);
+      await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: ch }, guard);
     }
     let gap = rand(55, 120);
     if (/\s/.test(ch)) gap += rand(80, 220);
@@ -502,12 +778,12 @@ async function readingPause() {
   if ((await settings()).humanPace) await sleep(rand(400, 900));
 }
 
-async function mouseClick(tabId, x, y, { button = 'left', clickCount = 1 } = {}) {
+async function mouseClick(tabId, x, y, { button = 'left', clickCount = 1, guard } = {}) {
   mousePos.set(tabId, { x, y });
   await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
   for (let c = 1; c <= clickCount; c++) {
-    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: c });
-    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: c });
+    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: c }, guard);
+    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: c }, guard);
   }
 }
 
@@ -517,7 +793,7 @@ const NAMED_KEYS = {
 };
 const MODIFIERS = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Cmd: 4, Shift: 8 };
 
-async function pressKey(tabId, chord) {
+async function pressKey(tabId, chord, guard) {
   const parts = chord.split('+');
   const key = parts.pop();
   let modifiers = 0;
@@ -536,8 +812,8 @@ async function pressKey(tabId, chord) {
   } else throw new Error(`Unknown key "${key}"`);
   if (modifiers & ~8) text = undefined; // no text for shortcuts like Control+a
   const k = key === 'Space' ? ' ' : key;
-  await cdp(tabId, 'Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', key: k, code, windowsVirtualKeyCode: keyCode, modifiers, text });
-  await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: k, code, windowsVirtualKeyCode: keyCode, modifiers });
+  await cdp(tabId, 'Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', key: k, code, windowsVirtualKeyCode: keyCode, modifiers, text }, guard);
+  await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: k, code, windowsVirtualKeyCode: keyCode, modifiers }, guard);
 }
 
 async function afterAction(tabId) {
@@ -634,7 +910,10 @@ const approvalWaiters = new Map();
 chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg?.approval && sender.id === chrome.runtime.id && sender.url?.startsWith(chrome.runtime.getURL('approve.html'))) approvalWaiters.get(msg.approval)?.(msg.answer);
 });
-async function askUser(tabId, { message, site = '', choices }) {
+function askUser(tabId, prompt) {
+  return withHumanWork(tabId, () => showApproval(tabId, prompt));
+}
+async function showApproval(tabId, { message, site = '', choices }) {
   const id = crypto.randomUUID();
   await chrome.storage.session.set({ [`approval:${id}`]: { message, site, choices } });
   if (tabId != null) pageQuiet(tabId, 'waiting', { message: 'Waiting for your OK in the Hermes Chrome window' });
@@ -765,6 +1044,7 @@ const TAKEOVER_IDLE_MS = 15_000; // a takeover pause ends by itself this long af
 async function pause(reason, by = '') {
   if (hud.paused) return;
   hud.paused = true;
+  refreshWorkGlows();
   pausedBy = by;
   hud.pausedReason = reason;
   await setGroupStatus('⏸');
@@ -782,6 +1062,7 @@ async function pause(reason, by = '') {
 
 function resume() {
   hud.paused = false;
+  refreshWorkGlows();
   pausedBy = '';
   hud.pausedReason = '';
   if (lastTabId != null) pageQuiet(lastTabId, 'resetTakeover');
@@ -794,6 +1075,7 @@ function resume() {
 // Stop the current task: cancel chat turns, refuse tool calls for a while, clear the plan.
 function haltTask() {
   haltUntil = Date.now() + 20_000;
+  clearWorkGlows();
   for (const chatId of chatPorts.keys()) ws?.readyState === 1 && ws.send(JSON.stringify({ type: 'chat_cancel', chatId }));
   for (const w of pauseWaiters) w.reject(new Error('The user pressed Stop. Do not continue; wait for new instructions.'));
   pauseWaiters = [];
@@ -828,10 +1110,154 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg?.recorded && sender.tab?.id === rec?.tabId) onRecorded(msg.recorded);
 });
 
+// The glow belongs to actual work on a tab, not the last tab, tab group or lock. Short
+// calls remain visible briefly; a renewed lease also lets the page self-clear if the worker goes away.
+const workGlows = new Map();
+const humanWork = new Map();
+const workCaptures = new Map();
+const WORK_TAIL_MS = 650, WORK_FADE_MS = 250, WORK_LEASE_MS = 12_000;
+
+function sendWorkGlow(tabId, documentId, args, fn = 'workGlow') {
+  // This is a visual hint only. Never inject a content script (or resolve a new tab) for it.
+  return chrome.tabs.sendMessage(tabId, { hc: 1, fn, args }, { documentId }).catch(() => null);
+}
+
+async function activePageFrame(tabId) {
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 }).catch(() => null);
+  return frame?.documentLifecycle === 'active' ? frame : null;
+}
+
+function isWorkCurrent(request) {
+  return relayReady && !lockRequest && request?.socket === ws && ws?.readyState === 1
+    && request.revision === scopeRevision && Date.now() >= haltUntil;
+}
+
+function refreshWorkGlow(tabId, immediate = false) {
+  const work = workGlows.get(tabId);
+  if (!work) return Promise.resolve();
+  if (!isWorkCurrent(work.request)) return clearWorkGlow(tabId);
+  clearTimeout(work.timer);
+  const now = Date.now();
+  const waiting = hud.paused || humanWork.has(tabId);
+  const suppressed = waiting || workCaptures.has(tabId);
+  if (waiting) work.until = 0;
+  const until = work.active ? now + WORK_LEASE_MS : work.until;
+  if (work.active && !suppressed) {
+    work.timer = setTimeout(() => refreshWorkGlow(tabId), WORK_LEASE_MS / 2);
+  } else if (!work.active && until + WORK_FADE_MS > now) {
+    work.timer = setTimeout(() => refreshWorkGlow(tabId), until + WORK_FADE_MS - now);
+  } else if (!work.active) {
+    workGlows.delete(tabId);
+  }
+  return sendWorkGlow(tabId, work.documentId, { until: suppressed ? 0 : until, immediate: immediate || suppressed });
+}
+
+const refreshWorkGlows = () => Promise.all([...workGlows.keys()].map((tabId) => refreshWorkGlow(tabId)));
+
+function clearWorkGlow(tabId) {
+  const work = workGlows.get(tabId);
+  if (!work) return;
+  workGlows.delete(tabId);
+  clearTimeout(work.timer);
+  return sendWorkGlow(tabId, work.documentId, { immediate: true });
+}
+
+function clearWorkGlows() { for (const tabId of workGlows.keys()) clearWorkGlow(tabId); }
+
+async function withPageWork(tabId, request, fn, expectedDocumentId) {
+  const frame = isWorkCurrent(request) ? await activePageFrame(tabId) : null;
+  const documentId = frame?.documentId;
+  if (!isWorkCurrent(request) || !documentId || !/^https?:/.test(frame.url || '')
+      || (expectedDocumentId !== undefined && expectedDocumentId !== documentId)) return fn();
+  let work = workGlows.get(tabId);
+  if (work && work.documentId !== documentId) { clearWorkGlow(tabId); work = null; }
+  if (!work) workGlows.set(tabId, work = { documentId, request, active: 0, until: 0, timer: null });
+  work.active++;
+  refreshWorkGlow(tabId);
+  let finished = false;
+  try { const result = await fn(); finished = true; return result; } finally {
+    if (workGlows.get(tabId) === work && --work.active === 0) {
+      if (!finished) clearWorkGlow(tabId);
+      else { work.until = Date.now() + WORK_TAIL_MS; refreshWorkGlow(tabId); }
+    }
+  }
+}
+
+function readWithGlow(tabId, request, fn, args) {
+  return withPageWork(tabId, request, () => {
+    pageQuiet(tabId, 'reading');
+    return page(tabId, fn, args);
+  });
+}
+
+async function withHumanWork(tabId, fn) {
+  if (tabId == null) return fn();
+  humanWork.set(tabId, (humanWork.get(tabId) || 0) + 1);
+  refreshWorkGlow(tabId);
+  try { return await fn(); } finally {
+    const remaining = humanWork.get(tabId) - 1;
+    if (remaining) humanWork.set(tabId, remaining);
+    else humanWork.delete(tabId);
+    refreshWorkGlow(tabId);
+  }
+}
+
+const screenshotQueue = new Map();
+function queueScreenshot(tabId, fn) {
+  const next = (screenshotQueue.get(tabId) || Promise.resolve()).catch(() => {}).then(fn);
+  screenshotQueue.set(tabId, next);
+  return next.finally(() => { if (screenshotQueue.get(tabId) === next) screenshotQueue.delete(tabId); });
+}
+
+async function captureWithoutGlow(tab, capture, { visible = false, fullOverlay = false } = {}) {
+  const tabId = tab.id;
+  const revision = scopeRevision;
+  let interrupted = false;
+  const onActivated = ({ windowId }) => { if (windowId === tab.windowId) interrupted = true; };
+  const onCommitted = ({ tabId: committedTab, frameId }) => {
+    if (committedTab === tabId && frameId === 0) interrupted = true;
+  };
+  chrome.webNavigation.onCommitted.addListener(onCommitted);
+  if (visible) chrome.tabs.onActivated.addListener(onActivated);
+  let documentId;
+  workCaptures.set(tabId, (workCaptures.get(tabId) || 0) + 1);
+  try {
+    documentId = (await activePageFrame(tabId))?.documentId;
+    if (!documentId) return null;
+    const stillHere = async () => {
+      const frame = await activePageFrame(tabId);
+      return frame?.documentId === documentId && frame.url === tab.url
+        && (!visible || (await chrome.tabs.query({ windowId: tab.windowId, active: true }))[0]?.id === tabId)
+        && !interrupted && revision === scopeRevision && !lockRequest && (!visible || !tabScope);
+    };
+    if (!(await stillHere())) return null;
+    const hidden = fullOverlay
+      ? await sendWorkGlow(tabId, documentId, { on: false, render: true }, 'overlayVisible')
+      : await sendWorkGlow(tabId, documentId, { immediate: true, render: true });
+    if (hidden ? (!hidden.ok || !hidden.r) : workGlows.get(tabId)?.documentId === documentId) return null;
+    if (!(await stillHere())) return null;
+    const image = await capture();
+    return await stillHere() ? image : null;
+  } finally {
+    chrome.webNavigation.onCommitted.removeListener(onCommitted);
+    if (visible) chrome.tabs.onActivated.removeListener(onActivated);
+    if (fullOverlay && documentId) await sendWorkGlow(tabId, documentId, { on: true }, 'overlayVisible');
+    const remaining = workCaptures.get(tabId) - 1;
+    if (remaining) workCaptures.set(tabId, remaining);
+    else workCaptures.delete(tabId);
+    refreshWorkGlow(tabId, true);
+  }
+}
+
+const captureVisibleWithoutGlow = (tab, options) => captureWithoutGlow(tab,
+  () => chrome.tabs.captureVisibleTab(tab.windowId, options), { visible: true });
+
 // Every injected input is wrapped so the page can tell the agent's events from the human's.
-async function acting(tabId, fn) {
-  await pageQuiet(tabId, 'acting', { on: true });
-  try { return await fn(); } finally { setTimeout(() => pageQuiet(tabId, 'acting', { on: false }), 300); }
+async function acting(tabId, request, fn, documentId) {
+  return withPageWork(tabId, request, async () => {
+    await pageQuiet(tabId, 'acting', { on: true });
+    try { return await fn(); } finally { setTimeout(() => pageQuiet(tabId, 'acting', { on: false }), 300); }
+  }, documentId);
 }
 
 // ------------------------------------------------------------ notifications
@@ -852,9 +1278,10 @@ const MAX_ACTIVITY = 60;
 let runId = 0, runStart = 0, lastActivityAt = 0;
 
 async function thumbnail(tab) {
-  if (!tab.active) return null;
+  if (!tab.active || tabScope || lockRequest) return null;
   try {
-    const url = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 60 });
+    const url = await captureVisibleWithoutGlow(tab, { format: 'jpeg', quality: 60 });
+    if (!url) return null;
     const bmp = await createImageBitmap(await (await fetch(url)).blob());
     const scale = Math.min(1, 480 / bmp.width);
     const c = new OffscreenCanvas(Math.round(bmp.width * scale), Math.round(bmp.height * scale));
@@ -890,16 +1317,18 @@ async function writeActivity(tabId, tool, label) {
 // ------------------------------------------------------------ tool methods
 const METHODS = {
   async tabs_list() {
-    const tabs = await agentTabs();
-    return { tabs: tabs.map((t) => ({ tabId: t.id, title: t.title, url: t.url, active: t.active })), text: JSON.stringify(tabs.map((t) => ({ tabId: t.id, title: t.title, url: t.url, active: t.active }))) };
+    const selected = tabScope ? await lockedTab() : null;
+    const tabs = (tabScope ? (selected ? [selected] : []) : await agentTabs())
+      .map((t) => ({ tabId: t.id, title: t.title, url: t.url, active: t.active }));
+    return { tabs, text: JSON.stringify(tabs), tabLock: { state: tabScope ? (selected ? 'locked' : 'unavailable') : 'off' } };
   },
 
-  async tab_open({ url, why, newTab }) {
+  async tab_open({ url, why, newTab }, request) {
     refuseUnsafeUrl(url);
     if (await hostBlocked(url)) throw new Error(`The user has blocked the agent on ${new URL(url).hostname}.`);
     if (!newTab) { // one tab by default: load the page in the agent's main tab
       const main = await mainTab();
-      if (main) return METHODS.navigate({ tabId: main.id, url, why });
+      if (main) return METHODS.navigate({ tabId: main.id, url, why }, request);
     }
     const from = lastTabId != null ? await chrome.tabs.get(lastTabId).catch(() => null) : null;
     await checkNavigation(from?.id ?? null, from?.url || '', url, why);
@@ -914,6 +1343,8 @@ const METHODS = {
     await waitForLoad(tab.id);
     refuseCertError(tab.id);
     pushHud();
+    // A tab-level load notification cannot tell whether the agent or the user chose the committed document.
+    // The next tool that works in the page can light it; this delay alone must not light a replacement page.
     await readingPause();
     logActivity(tab.id, 'open', why || `Opened ${hostOf(url)}`);
     return ok(summary(await chrome.tabs.get(tab.id)));
@@ -925,17 +1356,17 @@ const METHODS = {
     return ok(`closed tab ${tab.id}`);
   },
 
-  async navigate({ tabId, url, why }) {
+  async navigate({ tabId, url, why }, request) {
     refuseUnsafeUrl(url);
     const tab = await resolveTab(tabId);
+    const documentId = (await activePageFrame(tab.id))?.documentId ?? null;
     if (url !== 'back' && url !== 'forward') await checkNavigation(tab.id, tab.url, url, why);
-    if (url === 'back') await chrome.tabs.goBack(tab.id);
-    else if (url === 'forward') await chrome.tabs.goForward(tab.id);
-    else {
-      if (await hostBlocked(url)) throw new Error(`The user has blocked the agent on ${new URL(url).hostname}.`);
-      await sleep(350);
-      await chrome.tabs.update(tab.id, { url });
-    }
+    if (url !== 'back' && url !== 'forward' && await hostBlocked(url)) throw new Error(`The user has blocked the agent on ${new URL(url).hostname}.`);
+    await withPageWork(tab.id, request, async () => {
+      if (url === 'back') await chrome.tabs.goBack(tab.id);
+      else if (url === 'forward') await chrome.tabs.goForward(tab.id);
+      else { await sleep(350); await chrome.tabs.update(tab.id, { url }); }
+    }, documentId);
     await sleep(200);
     await waitForLoad(tab.id);
     refuseCertError(tab.id);
@@ -945,47 +1376,45 @@ const METHODS = {
     return ok(summary(await chrome.tabs.get(tab.id)));
   },
 
-  async read_page({ tabId, interactiveOnly }) {
+  async read_page({ tabId, interactiveOnly }, request) {
     const tab = await resolveTab(tabId);
-    pageQuiet(tab.id, 'reading');
-    return ok(await page(tab.id, 'outline', { interactiveOnly }));
+    return ok(await readWithGlow(tab.id, request, 'outline', { interactiveOnly }));
   },
 
-  async find({ tabId, query }) {
+  async find({ tabId, query }, request) {
     const tab = await resolveTab(tabId);
-    pageQuiet(tab.id, 'reading');
-    return ok(await page(tab.id, 'find', { query }));
+    return ok(await readWithGlow(tab.id, request, 'find', { query }));
   },
 
-  async get_text({ tabId, maxChars }) {
+  async get_text({ tabId, maxChars }, request) {
     const tab = await resolveTab(tabId);
-    pageQuiet(tab.id, 'reading');
-    return ok(await page(tab.id, 'text', { maxChars }));
+    return ok(await readWithGlow(tab.id, request, 'text', { maxChars }));
   },
 
-  async extract({ tabId, multiple, listSelectorHint, maxItems }) {
+  async extract({ tabId, multiple, listSelectorHint, maxItems }, request) {
     const tab = await resolveTab(tabId); // refuses blocked sites; watched sites are fine for reading
-    pageQuiet(tab.id, 'reading');
-    const res = await page(tab.id, 'extract', { multiple, listSelectorHint, maxItems });
+    const res = await readWithGlow(tab.id, request, 'extract', { multiple, listSelectorHint, maxItems });
     logActivity(tab.id, 'extract', multiple ? `Read ${res.items.length} items on ${hostOf(tab.url)}` : `Read ${hostOf(tab.url)} for extraction`);
     return { ...res, tabId: tab.id };
   },
 
   async screenshot({ tabId, forPing }) {
-    const tab = await resolveTab(tabId);
-    if (forPing && await hostWatched(tab.url)) return { text: 'no picture of this site leaves the browser' }; // bank, mail, payments
-    await chrome.tabs.update(tab.id, { active: true });
-    await pageQuiet(tab.id, 'overlayVisible', { on: false });
-    try {
-      const { data } = await cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 });
-      return { image: { data, mimeType: 'image/jpeg' }, text: summary(tab) };
-    } finally {
-      await pageQuiet(tab.id, 'overlayVisible', { on: true });
-    }
+    const { id } = await resolveTab(tabId);
+    return queueScreenshot(id, async () => {
+      const tab = await resolveTab(id);
+      if (forPing && await hostWatched(tab.url)) return { text: 'no picture of this site leaves the browser' }; // bank, mail, payments
+      await chrome.tabs.update(tab.id, { active: true });
+      const shot = await captureWithoutGlow(tab,
+        () => cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 }), { fullOverlay: true });
+      if (!shot) throw new Error('The page changed or was not ready for a screenshot. Try again.');
+      return { image: { data: shot.data, mimeType: 'image/jpeg' }, text: summary(tab) };
+    });
   },
 
-  async click({ tabId, ref, x, y, double, button, why }) {
+  async click({ tabId, ref, x, y, double, button, why }, request) {
     const tab = await resolveTab(tabId);
+    const guard = await approvedDocument(tab);
+    const documentId = guard?.documentId ?? (await activePageFrame(tab.id))?.documentId ?? null;
     let desc = `(${x}, ${y})`, size = 24;
     if (ref) {
       let w, h;
@@ -1003,45 +1432,52 @@ const METHODS = {
       : 'ok';
     typedSince.delete(tab.id);
     if (checked !== 'asked') await maybeConfirm(tab.id, desc, tab.url);
-    await acting(tab.id, async () => {
+    if (guard) await guard.check();
+    await acting(tab.id, request, async () => {
       await pointAt(tab.id, x, y, ref, size);
       await verifyTarget(tab, { ref, x, y, desc }); // the page may have changed while the user was deciding
-      await Promise.all([pageQuiet(tab.id, 'press', { x, y }), mouseClick(tab.id, x, y, { button, clickCount: double ? 2 : 1 })]);
-    });
+      await Promise.all([pageQuiet(tab.id, 'press', { x, y }), mouseClick(tab.id, x, y, { button, clickCount: double ? 2 : 1, guard })]);
+    }, documentId);
     const t = await afterAction(tab.id);
     logActivity(tab.id, 'click', why || `Clicked ${desc.replace(/^e\d+ /, '')}`);
     return ok(`clicked ${desc}${t && t.url !== tab.url ? ` → now at ${t.url}` : ''}`);
   },
 
-  async type({ tabId, ref, text, clear, submit, why, secret }) {
+  async type({ tabId, ref, text, clear, submit, why, secret }, request) {
     const tab = await resolveTab(tabId);
+    const guard = await approvedDocument(tab);
+    const documentId = guard?.documentId ?? (await activePageFrame(tab.id))?.documentId ?? null;
     await maybeAskSite(tab);
     if (submit) await checkIntent(tab.id, { action: 'type and submit', target: secret ? 'a hidden value' : `"${text.slice(0, 200)}"`, url: tab.url, why });
     if (!submit) typedSince.set(tab.id, secret ? 'a hidden value' : text); else typedSince.delete(tab.id);
     await maybeConfirm(tab.id, `${secret ? 'a hidden value' : `"${text.length > 40 ? text.slice(0, 39) + '…' : text}"`}${submit ? ' and submit' : ''}`, tab.url, 'type');
-    await acting(tab.id, () => typeInto(tab, { ref, text, clear, submit, why }));
+    if (guard) await guard.check();
+    await acting(tab.id, request, () => typeInto(tab, { ref, text, clear, submit, guard }), documentId);
     const t = submit ? await afterAction(tab.id) : null;
     logActivity(tab.id, 'type', why || (secret ? 'Typed a hidden value' : `Typed "${text.length > 40 ? text.slice(0, 39) + '…' : text}"`));
     return ok(`typed ${text.length} chars${ref ? ` into ${ref}` : ''}${submit ? ' and pressed Enter' : ''}${t && t.url !== tab.url ? ` → now at ${t.url}` : ''}`);
   },
 
-  async press_key({ tabId, key, why }) {
+  async press_key({ tabId, key, why }, request) {
     const tab = await resolveTab(tabId);
+    const guard = await approvedDocument(tab);
+    const documentId = guard?.documentId ?? (await activePageFrame(tab.id))?.documentId ?? null;
     await maybeAskSite(tab);
     if (/^(Enter|NumpadEnter)$/i.test(key) && typedSince.has(tab.id)) {
       await checkIntent(tab.id, { action: 'submit', target: `"${typedSince.get(tab.id).slice(0, 200)}" with Enter`, url: tab.url, why });
       typedSince.delete(tab.id);
     }
     await maybeConfirm(tab.id, key, tab.url, 'press');
-    await acting(tab.id, () => pressKey(tab.id, key));
+    if (guard) await guard.check();
+    await acting(tab.id, request, () => pressKey(tab.id, key, guard), documentId);
     const t = await afterAction(tab.id);
     logActivity(tab.id, 'key', why || `Pressed ${key}`);
     return ok(`pressed ${key}${t && t.url !== tab.url ? ` → now at ${t.url}` : ''}`);
   },
 
-  async scroll({ tabId, ref, direction = 'down', amount = 600, why }) {
+  async scroll({ tabId, ref, direction = 'down', amount = 600, why }, request) {
     const tab = await resolveTab(tabId);
-    return acting(tab.id, async () => {
+    return acting(tab.id, request, async () => {
       if (ref) {
         const { x, y, desc } = await page(tab.id, 'locate', { ref });
         await pointAt(tab.id, x, y, ref);
@@ -1074,44 +1510,53 @@ const METHODS = {
 
   async handoff({ tabId, message, timeoutSec = 600 }) {
     const tab = await resolveTab(tabId);
-    await chrome.tabs.update(tab.id, { active: true });
-    await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-    await setGroupStatus('✋');
-    const s = await settings();
-    notify(`${s.agentName} needs you`, `${message} (${hostOf(tab.url)})`, tab.id);
-    logActivity(tab.id, 'handoff', `Asked you: ${message}`);
-    let status;
-    needsYou++;
-    refreshIndicators();
-    try {
-      status = await page(tab.id, 'handoff', { message, timeoutSec });
-    } catch {
-      status = 'page-changed';
-    } finally {
-      needsYou--;
+    return withHumanWork(tab.id, async () => {
+      await chrome.tabs.update(tab.id, { active: true });
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      await setGroupStatus('✋');
+      const s = await settings();
+      notify(`${s.agentName} needs you`, `${message} (${hostOf(tab.url)})`, tab.id);
+      logActivity(tab.id, 'handoff', `Asked you: ${message}`);
+      let status;
+      needsYou++;
       refreshIndicators();
-    }
-    const t = await chrome.tabs.get(tab.id);
-    const note = { solved: 'The challenge on the page was completed by the user. Continue from where the page is now.', done: 'The user says they are done.', skipped: 'The user skipped this step.', timeout: 'No response before the timeout.', 'page-changed': 'The page navigated while waiting (the user probably completed the step).' }[status];
-    return ok(`${note} Now at ${t.url}. Call read_page to continue.`);
+      try {
+        status = await page(tab.id, 'handoff', { message, timeoutSec });
+      } catch {
+        status = 'page-changed';
+      } finally {
+        needsYou--;
+        refreshIndicators();
+      }
+      const t = await chrome.tabs.get(tab.id);
+      const note = { solved: 'The challenge on the page was completed by the user. Continue from where the page is now.', done: 'The user says they are done.', skipped: 'The user skipped this step.', timeout: 'No response before the timeout.', 'page-changed': 'The page navigated while waiting (the user probably completed the challenge).' }[status];
+      return ok(`${note} Now at ${t.url}. Call read_page to continue.`);
+    });
   },
 
   // Several steps in one round trip. Each step runs through the same checks as a single call (a why on every
   // change, new-site prompt, risky/watched approval, pause and Stop). Stops at the first error, and when a step
   // moves the page somewhere else before steps that rely on element refs from the old page.
-  async batch({ tabId, actions = [] }) {
+  async batch({ tabId, actions = [] }, request) {
     if (!Array.isArray(actions) || !actions.length) throw new Error('batch needs a non-empty actions list');
     if (actions.length > BATCH_MAX) throw new Error(`batch takes at most ${BATCH_MAX} actions; split the work`);
+    const revision = scopeRevision;
+    if (tabScope) {
+      const selected = await resolveTab(tabId);
+      if (actions.some((a) => a.action === 'navigate' || (a.tabId != null && a.tabId !== selected.id))) throw new Error(LOCK_ONLY);
+      tabId = selected.id;
+    }
     const results = [];
     for (let i = 0; i < actions.length; i++) {
       const { action, ...params } = actions[i] || {};
       const label = `${i + 1}. ${action}`;
       if (Date.now() < haltUntil) { results.push(`${label}: not run, the user pressed Stop`); break; }
       await waitWhilePaused();
+      if (revision !== scopeRevision) throw new Error('The tab lock changed. Start a new browser request.');
       const tab = await resolveTab(params.tabId ?? tabId);
       const before = tab.url;
       try {
-        const r = await METHODS[action]({ ...params, tabId: tab.id });
+        const r = await METHODS[action]({ ...params, tabId: tab.id }, request);
         results.push(`${label}: ${r?.text ?? 'done'}`);
       } catch (e) {
         results.push(`${label}: FAILED: ${e?.message || e}`);
@@ -1128,12 +1573,12 @@ const METHODS = {
     return ok(results.join('\n'));
   },
 
-  async eval_js({ tabId, expression }) {
+  async eval_js({ tabId, expression }, request) {
     const s = await settings();
     if (!s.allowEval) throw new Error('eval_js is disabled. The user can enable it in the Hermes Chrome options.');
     const tab = await resolveTab(tabId);
     if (await hostWatched(tab.url)) throw new Error(`eval_js is not allowed on ${hostOf(tab.url)} (a site that needs the user's OK for every action).`);
-    const r = await cdp(tab.id, 'Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    const r = await withPageWork(tab.id, request, () => cdp(tab.id, 'Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }));
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     return ok(JSON.stringify(r.result.value ?? null));
   },
@@ -1152,7 +1597,7 @@ const METHODS = {
   async report({ summary: text }) {
     await logChain;
     const { activity = [] } = await chrome.storage.local.get('activity');
-    const run = activity.filter((a) => a.run === runId);
+    const run = tabScope ? [] : activity.filter((a) => a.run === runId);
     const secs = Math.round(((run.at(-1)?.t || Date.now()) - (runStart || Date.now())) / 1000);
     const stats = { steps: run.length, handoffs: run.filter((a) => a.tool === 'handoff').length, seconds: secs,
       pages: [...new Set(run.map((a) => hostOf(a.url || '')))].filter(Boolean) };
@@ -1161,7 +1606,7 @@ const METHODS = {
     onceHosts.clear();
     checkedHosts.clear();
     typedSince.clear();
-    const closed = await closeExtraTabs();
+    const closed = tabScope ? 0 : await closeExtraTabs();
     await setGroupStatus('✅');
     pushHud();
     const chatting = new Set(chatPorts.values()); // only the panel whose chat asked for this task
@@ -1170,7 +1615,7 @@ const METHODS = {
   },
 
   // Replay a recorded workflow step by step; on the first failure, hand back to the agent with context.
-  async replay({ name, steps }) {
+  async replay({ name, steps }, request) {
     if (!Array.isArray(steps) || !steps.length) throw new Error('replay needs steps');
     hud.plan = { steps: steps.map(stepLabel), done: 0 };
     newRun();
@@ -1182,7 +1627,7 @@ const METHODS = {
       await setGroupStatus('⏳');
       pushHud();
       try {
-        await replayStep(st, why);
+        await replayStep(st, why, request);
       } catch (e) {
         return ok(`Replay of "${name}" stopped at step ${i + 1}/${steps.length} (${stepLabel(st)}): ${e.message}. `
           + `Steps 1-${i} are done. Look at the page (read_page) and finish the remaining steps yourself: `
@@ -1204,53 +1649,57 @@ function stepLabel(s) {
   }[s.action] || s.action;
 }
 
-async function replayStep(st, why) {
+async function replayStep(st, why, request) {
   if (st.action === 'open') {
     const tabs = await agentTabs();
-    return tabs.length && lastTabId != null ? METHODS.navigate({ url: st.url, why }) : METHODS.tab_open({ url: st.url, why });
+    return tabs.length && lastTabId != null ? METHODS.navigate({ url: st.url, why }, request) : METHODS.tab_open({ url: st.url, why }, request);
   }
-  if (st.action === 'navigate') return METHODS.navigate({ url: st.url, why });
+  if (st.action === 'navigate') return METHODS.navigate({ url: st.url, why }, request);
   const tab = await resolveTab();
-  if (st.action === 'key') return METHODS.press_key({ key: st.key, why });
-  const ref = await page(tab.id, 'resolveTarget', { target: st.target, timeoutMs: 10_000 });
-  if (st.action === 'click') return METHODS.click({ ref, why });
+  if (st.action === 'key') return METHODS.press_key({ tabId: tab.id, key: st.key, why }, request);
+  const documentId = (await activePageFrame(tab.id))?.documentId ?? null;
+  const ref = await withPageWork(tab.id, request, () => page(tab.id, 'resolveTarget', { target: st.target, timeoutMs: 10_000 }), documentId);
+  if (st.action === 'click') return METHODS.click({ tabId: tab.id, ref, why }, request);
   if (st.action === 'type' && st.secret) { // never replay secrets: focus the field and let the human type it
-    await METHODS.click({ ref, why });
-    return METHODS.handoff({ message: `Please type your ${st.target?.name || 'password'} here, then press Done.` });
+    await METHODS.click({ tabId: tab.id, ref, why }, request);
+    return METHODS.handoff({ tabId: tab.id, message: `Please type your ${st.target?.name || 'password'} here, then press Done.` });
   }
-  if (st.action === 'type') return METHODS.type({ ref, text: String(st.value ?? ''), clear: true, why });
+  if (st.action === 'type') return METHODS.type({ tabId: tab.id, ref, text: String(st.value ?? ''), clear: true, why }, request);
   if (st.action === 'select') {
     await maybeAskSite(tab);
     await maybeConfirm(tab.id, `"${st.label || st.value}"`, tab.url, 'choose');
     const { x, y } = await page(tab.id, 'locate', { ref });
-    await acting(tab.id, () => pointAt(tab.id, x, y, ref));
-    if (!(await page(tab.id, 'selectOption', { ref, value: st.value }))) throw new Error(`option "${st.label || st.value}" is not available`);
+    await acting(tab.id, request, async () => {
+      await pointAt(tab.id, x, y, ref);
+      if (!(await page(tab.id, 'selectOption', { ref, value: st.value }))) throw new Error(`option "${st.label || st.value}" is not available`);
+    }, documentId);
     return logActivity(tab.id, 'select', why);
   }
   throw new Error(`unknown step type ${st.action}`);
 }
 
-async function typeInto(tab, { ref, text, clear, submit, why }) {
+async function typeInto(tab, { ref, text, clear, submit, guard }) {
+  if (guard) await guard.check();
   if (ref) {
     const { x, y } = await page(tab.id, 'locate', { ref });
     await pointAt(tab.id, x, y, ref);
-    await Promise.all([pageQuiet(tab.id, 'press', { x, y }), mouseClick(tab.id, x, y)]);
-    if (clear) await page(tab.id, 'clearField', { ref });
+    await Promise.all([pageQuiet(tab.id, 'press', { x, y }), mouseClick(tab.id, x, y, { guard })]);
+    if (clear) await page(tab.id, 'clearField', { ref }, guard?.documentId);
   }
   await pageQuiet(tab.id, 'typing', { ref, on: true });
   try {
-    if ((await settings()).humanPace && text.length <= 300) await typeHuman(tab.id, text);
+    if ((await settings()).humanPace && text.length <= 300) await typeHuman(tab.id, text, guard);
     else {
       // Long text (or fast mode): small chunks so the page and the watcher still see it happen.
       for (let i = 0; i < text.length; i += 12) {
-        await cdp(tab.id, 'Input.insertText', { text: text.slice(i, i + 12) });
+        await cdp(tab.id, 'Input.insertText', { text: text.slice(i, i + 12) }, guard);
         if (text.length > 12) await sleep(35);
       }
     }
   } finally {
     await pageQuiet(tab.id, 'typing', { on: false });
   }
-  if (submit) await pressKey(tab.id, 'Enter');
+  if (submit) await pressKey(tab.id, 'Enter', guard);
 }
 
 // ------------------------------------------------------------ side-panel chat
@@ -1305,24 +1754,50 @@ async function mentionedTabs(ids, notice) {
   return out;
 }
 
-async function adoptActiveTab() {
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (!tab || !/^https?:/.test(tab.url || '') || PROTECTED.test(tab.url) || await hostBlocked(tab.url)) return null;
-  await addToGroup(tab.id);
-  lastTabId = tab.id;
-  return tab;
+async function adoptActiveTab(revision) {
+  await lockGrouping; // don't race returning a temporarily grouped tab on unlock
+  const stillAllowed = () => revision === scopeRevision && !tabScope && !lockRequest;
+  if (!stillAllowed() || pendingTabShare) return null;
+  const share = pendingTabShare = {};
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!(await eligibleTab(tab)) || !stillAllowed()) return null;
+    if (tab.groupId !== await groupId()) share.tabId = tab.id;
+    const gid = await addToGroup(tab.id, stillAllowed);
+    if (gid == null) return null;
+    if (!stillAllowed()) {
+      if (gid !== tab.groupId) {
+        const current = await chrome.tabs.get(replacementOf(tab.id)).catch(() => null);
+        await restoreTabGroup(current, gid, tab.groupId);
+      }
+      return null;
+    }
+    lastTabId = tab.id;
+    return tab;
+  } finally {
+    pendingTabShare = null;
+  }
 }
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'chat') return;
   panelPorts.add(port);
   port.onMessage.addListener(async (msg) => {
+    if (msg.type === 'tab_lock_status') { sendTabLockStatus(); return; }
+    if (msg.type === 'toggle_tab_lock' && port.sender?.url === chrome.runtime.getURL('sidepanel.html')) {
+      await toggleTabLock(msg);
+      return;
+    }
     if (msg.type === 'new') { await conversationId(true); return; }
     if (msg.type === 'meta') { if (ws?.readyState === 1) ws.send(JSON.stringify({ type: 'chat_meta' })); return; }
     if (msg.type === 'capture') {
+      if (tabScope || lockRequest) {
+        sendTabLockStatus('Unlock to attach a screenshot, or ask Hermes to capture the locked tab.');
+        return;
+      }
       const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       const dataUrl = tab && /^https?:/.test(tab.url || '')
-        ? await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 80 }).catch(() => null) : null;
+        ? await captureVisibleWithoutGlow(tab, { format: 'jpeg', quality: 80 }).catch(() => null) : null;
       port.postMessage({ type: 'capture', dataUrl, title: tab?.title });
       return;
     }
@@ -1330,7 +1805,11 @@ chrome.runtime.onConnect.addListener((port) => {
     if (msg.type === 'pause') { pause('Paused from the side panel. Press ▶ to let it continue.'); return; }
     if (msg.type === 'resume') { resume(); return; }
     if (msg.type === 'hud') { port.postMessage({ type: 'hud', hud }); return; }
-    if (msg.type === 'rec_start') { port.postMessage({ type: 'rec_started', ...(await startRecording()) }); return; }
+    if (msg.type === 'rec_start') {
+      const result = tabScope || lockRequest ? { ok: false, error: LOCK_ONLY } : await startRecording();
+      port.postMessage({ type: 'rec_started', ...result });
+      return;
+    }
     if (msg.type === 'rec_stop') { stopRecording(); return; }
     if (['list_recordings', 'run_recording', 'delete_recording'].includes(msg.type)) {
       if (ws?.readyState === 1) ws.send(JSON.stringify({ ...msg, id: msg.id || crypto.randomUUID() }));
@@ -1346,22 +1825,37 @@ chrome.runtime.onConnect.addListener((port) => {
     }
     if (msg.type !== 'send') return;
     const chatId = crypto.randomUUID();
-    if (ws?.readyState !== 1) { port.postMessage({ type: 'chat_event', chatId, kind: 'error', message: 'Not connected to Hermes. Right-click the toolbar icon → Settings.' }); return; }
+    if (!relayReady || ws?.readyState !== 1) { port.postMessage({ type: 'chat_event', chatId, kind: 'error', message: 'Not connected to Hermes. Right-click the toolbar icon → Settings.' }); return; }
     haltUntil = 0;
-    const tab = msg.useTab ? await adoptActiveTab() : null;
-    if (msg.useTab && !tab) port.postMessage({ type: 'chat_event', chatId, kind: 'notice', message: await shareBlocker() || 'This tab could not be shared.' });
-    const mentioned = await mentionedTabs(msg.mentions, (message) => port.postMessage({ type: 'chat_event', chatId, kind: 'notice', message }));
+    const revision = scopeRevision;
+    if (msg.useTab && msg.lockRevision !== revision) {
+      port.postMessage({ type: 'chat_event', chatId, kind: 'error', message: 'The tab lock changed. Send your message again.' });
+      return;
+    }
+    const restricted = !!(tabScope || lockRequest);
+    const tab = restricted ? await lockedTab() : msg.useTab ? await adoptActiveTab(revision) : null;
+    const notice = (message) => port.postMessage({ type: 'chat_event', chatId, kind: 'notice', message });
+    if (restricted && !tab) notice('Browser tools are restricted to the locked tab.');
+    else if (msg.useTab && !tab) notice(await shareBlocker() || 'This tab could not be shared.');
+    if (restricted && msg.mentions?.length) notice('Other tabs are not shared while Hermes is locked to one tab.');
+    const mentioned = restricted ? '' : await mentionedTabs(msg.mentions, notice);
     const context = [
       `[Sent from the Hermes Chrome side panel. Do browser work only with the Hermes Chrome tools (chrome_* from the hermes-chrome plugin, or the hermes_chrome MCP tools; load them with tool_search "chrome"), never the built-in browser tools.`,
       `This is the user's browser "${(await settings()).deviceName || defaultDeviceName()}": use it (pass that as browser to the chrome_* tools).`,
-      tab ? `The user is looking at tab ${tab.id}: "${tab.title}" ${tab.url}. It is in your tab group; "this page" means this tab.` : 'No tab is shared; open one if needed.',
+      restricted ? (tab ? `Hermes is locked to tab ${tab.id}; use only that tab.` : 'Hermes is restricted to its locked tab; do not try another tab or browser.')
+        : tab ? `The user is looking at tab ${tab.id}: "${tab.title}" ${tab.url}. It is in your tab group; "this page" means this tab.` : 'No tab is shared; open one if needed.',
       msg.model ? `The user picked the model for this chat: you are running as ${msg.model} (provider ${msg.provider}), not the profile's default model; if asked which model you are, say that.` : '',
       `Reply in short plain prose; the panel is narrow.]`,
     ].filter(Boolean).join(' ');
+    const conversation = await conversationId();
+    if (revision !== scopeRevision || (!restricted && lockRequest) || ws?.readyState !== 1) {
+      port.postMessage({ type: 'chat_event', chatId, kind: 'error', message: 'The tab lock or connection changed. Send your message again.' });
+      return;
+    }
     chatPorts.set(chatId, port);
     port.postMessage({ type: 'chat_event', chatId, kind: 'start', tab: tab ? { title: tab.title, url: tab.url } : null });
     ws.send(JSON.stringify({
-      type: 'chat', chatId, conversation: await conversationId(), text: `${context}\n\n${msg.text}${mentioned}`,
+      type: 'chat', chatId, conversation, text: `${context}\n\n${msg.text}${mentioned}`,
       images: msg.images || [], files: msg.files || [], model: msg.model || null, provider: msg.provider || null,
     }));
     setGroupStatus('⏳');
@@ -1414,6 +1908,7 @@ function onRecorded(step) {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.url || info.title || info.status === 'complete') tabLockChanged(tabId, info.url);
   if (rec && tabId === rec.tabId) {
     if (info.url && Date.now() - rec.lastInputAt > 2500 && info.url !== rec.steps.at(-1)?.url) {
       rec.steps.push({ action: 'navigate', url: info.url });
@@ -1464,9 +1959,20 @@ function expireTaskState() { // "Allow once" and passed checks belong to one tas
   lastCall = Date.now();
 }
 
-async function handle({ id, method, params }) {
-  const reply = (body) => ws?.readyState === 1 && ws.send(JSON.stringify({ id, ...body }));
+const DISABLED_WHILE_LOCKED = new Set(['tab_open', 'tab_close', 'navigate', 'eval_js', 'replay']);
+
+function announceIdle() {
+  if (!busy && relayReady && tabLockSupported && ws?.readyState === 1) ws.send(JSON.stringify({ type: 'tab_lock_idle' }));
+}
+
+async function handle({ id, method, params, tabLock }) {
+  const socket = ws, revision = scopeRevision;
+  const reply = (body) => socket === ws && socket?.readyState === 1 && socket.send(JSON.stringify({ id, ...body }));
   if (!METHODS[method]) return reply({ error: `Unknown method ${method}` });
+  if (!relayReady || lockRequest || tabScope?.other || (tabLock ?? null) !== (tabScope?.token ?? null)) {
+    return reply({ error: 'The tab lock is changing or unavailable. Check browser status and try again.' });
+  }
+  if (tabScope && DISABLED_WHILE_LOCKED.has(method)) return reply({ error: LOCK_ONLY });
   if (Date.now() < haltUntil) return reply({ error: 'The user pressed Stop. Do not continue; wait for new instructions.' });
   expireTaskState();
   const whyErr = missingWhy(method, params);
@@ -1477,13 +1983,19 @@ async function handle({ id, method, params }) {
   try {
     // Human has the wheel: anything that touches the page waits. Looking does not fight them for it.
     if (!['tabs_list', 'plan', 'report', 'read_page', 'find', 'get_text', 'screenshot'].includes(method)) await waitWhilePaused();
+    if (revision !== scopeRevision || socket !== ws) throw new Error('The tab lock or browser connection changed.');
     if (method !== 'handoff') setGroupStatus('⏳');
     pushHud();
-    reply({ result: await METHODS[method](params || {}) });
+    const result = await METHODS[method](params || {}, { socket, revision });
+    if (revision !== scopeRevision) throw new Error('The tab lock changed. Start a new browser request.');
+    reply({ result });
   } catch (e) {
     reply({ error: String(e?.message || e) });
   } finally {
     markActive();
-    if (--busy === 0) idleTimer = setTimeout(() => { if (!hud.paused) setGroupStatus('✅'); }, 3000);
+    if (--busy === 0) {
+      announceIdle();
+      idleTimer = setTimeout(() => { if (!hud.paused) setGroupStatus('✅'); }, 3000);
+    }
   }
 }

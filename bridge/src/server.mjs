@@ -52,7 +52,7 @@ function pairSecret(create) {
   return s;
 }
 
-// `hermes-chrome-bridge pair`: ask the running bridge for a code and exit.
+// Local operator commands use the same per-user secret; neither is exposed through MCP.
 if (process.argv[2] === 'pair') {
   try {
     const r = await fetch(`http://127.0.0.1:${PORT}/pair`, { method: 'POST', headers: { 'x-hc-secret': pairSecret(false) } });
@@ -66,13 +66,44 @@ if (process.argv[2] === 'pair') {
   }
 }
 
+if (process.argv[2] === 'unlock') {
+  const args = process.argv.slice(3);
+  if (args.length > 1 || (args.length && args[0] !== '--browser-stopped')) {
+    console.error('Usage: hermes-chrome-bridge unlock [--browser-stopped]');
+    process.exit(1);
+  }
+  try {
+    const r = await fetch(`http://127.0.0.1:${PORT}/unlock`, { method: 'POST',
+      headers: { 'x-hc-secret': pairSecret(false), 'content-type': 'application/json' },
+      body: JSON.stringify({ browserStopped: args.length === 1 }) });
+    const { message } = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(message || `Unlock refused (HTTP ${r.status}).`);
+    console.log(message);
+    process.exit(0);
+  } catch (e) {
+    console.error(`Could not unlock the tab: ${e.message}`);
+    process.exit(1);
+  }
+}
+
 // ---------------------------------------------------------------- pairing
 const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 const codes = new Map(); // code -> expiry ms
 let pairFailures = 0;
 const devicesFile = path.join(STATE_DIR, 'devices.json');
+const tabLockFile = path.join(STATE_DIR, 'tab-lock.json');
+const drainFile = path.join(STATE_DIR, 'tab-lock-drain.json');
 const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 const readDevices = () => { try { return JSON.parse(fs.readFileSync(devicesFile, 'utf8')); } catch { return {}; } };
+function readState(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) { if (e.code !== 'ENOENT') throw e; return fallback; }
+}
+function writeState(file, value) {
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
 function writeDevices(d) {
   fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   const tmp = `${devicesFile}.tmp`; // write then rename: readers never see a half-written file
@@ -106,19 +137,132 @@ const checkDevice = (id, key) => { const d = readDevices()[id || '']; return !!d
 
 // ---------------------------------------------------------------- extension link
 class ExtensionLink {
-  constructor() { this.ws = null; this.info = null; this.pending = new Map(); this.seq = 0; }
+  constructor() {
+    this.ws = null; this.info = null; this.pending = new Map(); this.seq = 0;
+    this.sockets = new Map(); // includes replaced sockets until their transport closes
+    this.tabLock = readState(tabLockFile, null);
+    const devices = readState(drainFile, []);
+    if (!Array.isArray(devices) || devices.some((id) => typeof id !== 'string' || !id)) throw new Error('Invalid browser drain state.');
+    this.unconfirmed = new Set(devices); // previous sockets/relay process
+  }
   get connected() { return !!this.ws && this.ws.readyState === 1; }
 
+  scope() {
+    if (!this.tabLock) return null;
+    return this.tabLock.device === this.info?.device ? { token: this.tabLock.token } : { other: 'another paired browser' };
+  }
+
+  saveLock(lock) {
+    writeState(tabLockFile, lock);
+    this.tabLock = lock;
+  }
+
+  saveDrain(adding) {
+    const devices = new Set(this.unconfirmed);
+    if (this.pending.size) devices.add(this.info.device);
+    if (adding !== undefined) devices.add(adding);
+    writeState(drainFile, [...devices]);
+  }
+
+  saveDrainConfirmation(device) {
+    try { this.saveDrain(); }
+    catch (e) {
+      this.unconfirmed.add(device);
+      log('could not save browser drain confirmation', e);
+    }
+  }
+
+  confirmPriorWork() {
+    // Idle frames have no call watermark. They can confirm retired work but might cross a call
+    // on this socket that the browser has not received yet.
+    const device = this.info.device;
+    if (this.unconfirmed.delete(device) && !this.pending.size) this.saveDrainConfirmation(device);
+  }
+
+  retireSocket() {
+    if (this.pending.size) this.unconfirmed.add(this.info.device); // already persisted before dispatch
+    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error(UNAVAILABLE)); }
+    this.pending.clear();
+    for (const ac of chats.values()) ac.abort();
+  }
+
+  drainError() {
+    if (this.pending.size) return 'Browser work is running or awaiting confirmation. Try again when it finishes, or reconnect the affected browser if no result arrives.';
+    if (this.unconfirmed.size) {
+      const devices = readDevices();
+      const names = [...this.unconfirmed].map((id) => JSON.stringify(devices[id]?.name || id)).join(', ');
+      return `Browser work may still be running in ${names}. Reconnect the affected browser(s) to confirm idle, or completely stop them and run hermes-chrome-bridge unlock --browser-stopped.`;
+    }
+  }
+
+  unlock(browserStopped) {
+    let recovered = false;
+    if (browserStopped) {
+      const affected = new Set(this.unconfirmed);
+      if (this.tabLock) affected.add(this.tabLock.device);
+      if (this.pending.size || [...this.sockets.values()].some((id) => affected.has(id))) {
+        return { error: 'Recovery refused: completely stop the affected browser(s) and wait for them to disconnect first.' };
+      }
+      if (this.unconfirmed.size) {
+        writeState(drainFile, []);
+        this.unconfirmed.clear();
+        recovered = true;
+      }
+    } else {
+      const error = this.drainError();
+      if (error) return { error };
+    }
+    if (!this.tabLock) return { message: recovered ? 'Cleared unconfirmed browser work. No tab is locked.' : 'No tab is locked.' };
+    this.saveLock(null);
+    if (this.connected && this.info.tabLockVersion === 1) this.ws.send(JSON.stringify({ type: 'tab_lock', scope: null }));
+    return { message: 'Unlocked the Hermes Chrome tab.' };
+  }
+
+  changeTabLock(ws, msg) {
+    let error;
+    const token = msg.token;
+    if (this.info.tabLockVersion !== 1 || !Object.hasOwn(msg, 'token') || !Object.hasOwn(msg, 'expected')) error = 'Unsupported tab lock request.';
+    else if (this.scope()?.other) error = 'Hermes is locked to a tab in another paired browser.';
+    else if (msg.expected !== (this.tabLock?.token ?? null)) error = 'The tab lock changed. Check its current state and try again.';
+    else if (token === null && !this.tabLock) error = 'No tab is locked.';
+    else if (token !== null && (this.tabLock || typeof token !== 'string' || !/^[0-9a-f-]{36}$/.test(token))) error = 'Invalid lock request. Unlock the current tab first.';
+    else if (!(error = this.drainError())) {
+      const lock = token === null ? null : { device: this.info.device, token };
+      try {
+        this.saveLock(lock);
+      } catch {
+        error = 'Could not save the tab lock.';
+      }
+    }
+    ws.send(JSON.stringify({ type: 'tab_lock', requestId: msg.requestId, scope: this.scope(), error }));
+  }
+
   attach(ws, hello) {
-    if (this.ws) this.ws.close(4000, 'replaced by a newer connection');
+    if (this.ws) {
+      this.ws.close(4000, 'replaced by a newer connection');
+      this.retireSocket();
+    }
     this.ws = ws;
-    this.info = { browser: hello.browser, version: hello.version };
+    this.info = { browser: hello.browser, version: hello.version, device: hello.deviceId, tabLockVersion: hello.tabLockVersion };
+    this.sockets.set(ws, hello.deviceId);
     log('extension connected', hello.browser || '', hello.version || '');
     ws.on('message', (raw) => {
+      if (this.ws !== ws) return;
       let msg;
       try { msg = JSON.parse(raw); } catch { return; }
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
       if (msg.type === 'ping') { ws.send(JSON.stringify({ type: 'pong' })); return; }
-      if (msg.type === 'chat') { runChat(ws, msg); return; }
+      if (msg.type === 'tab_lock') { this.changeTabLock(ws, msg); return; }
+      if (msg.type === 'tab_lock_idle') {
+        if (this.info.tabLockVersion === 1) this.confirmPriorWork();
+        return;
+      }
+      if (msg.type === 'chat') {
+        if (this.tabLock && (this.scope()?.other || this.info.tabLockVersion !== 1)) {
+          ws.send(JSON.stringify({ type: 'chat_event', chatId: msg.chatId, kind: 'error', message: 'Hermes is locked to another browser or needs the updated extension.' }));
+        } else runChat(ws, msg);
+        return;
+      }
       if (msg.type === 'chat_cancel') { chats.get(msg.chatId)?.abort(); return; }
       if (msg.type === 'chat_meta') { chatMeta(ws); return; }
       if (msg.type === 'list_recordings') { ws.send(JSON.stringify({ type: 'recordings', items: listRecordings() })); return; }
@@ -130,29 +274,41 @@ class ExtensionLink {
       }
       if (msg.type === 'run_recording') { runRecording(ws, msg); return; }
       if (msg.type === 'save_skill') { ws.send(JSON.stringify({ type: 'skill_saved', id: msg.id, ...saveRecording(msg) })); return; }
-      const p = this.pending.get(msg.id);
+      const p = msg.type == null && this.pending.get(msg.id);
       if (!p) return;
       this.pending.delete(msg.id);
+      if (!this.unconfirmed.has(this.info.device) && !this.pending.size) this.saveDrainConfirmation(this.info.device);
       clearTimeout(p.timer);
       msg.error ? p.reject(new Error(msg.error)) : p.resolve(msg.result);
     });
     ws.on('close', () => {
+      this.sockets.delete(ws);
       if (this.ws !== ws) return;
       log('extension disconnected');
-      for (const ac of chats.values()) ac.abort();
+      this.retireSocket();
       this.ws = null;
-      for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error(UNAVAILABLE)); }
-      this.pending.clear();
     });
   }
 
   call(method, params, timeoutMs = CALL_TIMEOUT_MS) {
+    if (this.tabLock && (!this.connected || this.scope()?.other || this.info.tabLockVersion !== 1)) {
+      return Promise.reject(new Error('The locked tab is unavailable. Reconnect its browser or run hermes-chrome-bridge unlock.'));
+    }
     if (!this.connected) return Promise.reject(new Error(UNAVAILABLE));
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timed out after ${timeoutMs} ms`)); }, timeoutMs);
+      const payload = JSON.stringify({ id, method, params, tabLock: this.tabLock?.token ?? null });
+      const device = this.info.device;
+      // Persist before dispatch in case the relay exits before the browser completes the call.
+      if (!this.pending.size && !this.unconfirmed.has(device)) this.saveDrain(device);
+      const timer = setTimeout(() => reject(new Error(`${method} timed out after ${timeoutMs} ms`)), timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(payload, (error) => { if (error) { clearTimeout(timer); reject(error); } });
+      } catch (e) {
+        clearTimeout(timer);
+        reject(e); // a send failure isn't proof of remote completion
+      }
     });
   }
 }
@@ -405,12 +561,15 @@ function buildMcpServer() {
         const text = exportRecords(args);
         return { content: [{ type: 'text', text }], isError: text.startsWith('{"error"') };
       }
-      if (!ext.connected) return { content: [{ type: 'text', text: UNAVAILABLE }], isError: true };
-      if (name === 'replay') return { content: [{ type: 'text', text: await replay(args) }] };
       if (name === 'browser_status') {
+        if (!ext.connected && !ext.tabLock) return { content: [{ type: 'text', text: UNAVAILABLE }], isError: true };
         const tabs = await ext.call('tabs_list', {}).catch(() => null);
-        return { content: [{ type: 'text', text: JSON.stringify({ connected: true, browser: ext.info?.browser, extension: ext.info?.version, tabs: tabs?.tabs ?? [] }) }] };
+        const tabLock = tabs?.tabLock ?? { state: ext.tabLock ? 'unavailable' : 'off' };
+        return { content: [{ type: 'text', text: JSON.stringify({ connected: ext.connected, browser: ext.info?.browser,
+          extension: ext.info?.version, tabs: tabs?.tabs ?? [], tabLock }) }] };
       }
+      if (!ext.connected && !ext.tabLock) return { content: [{ type: 'text', text: UNAVAILABLE }], isError: true };
+      if (name === 'replay') return { content: [{ type: 'text', text: await replay(args) }] };
       const timeout = name === 'handoff' ? ((args.timeoutSec ?? 600) + 15) * 1000
         : name === 'batch' ? Math.min(900, 120 + 30 * args.actions.length) * 1000 : CALL_TIMEOUT_MS;
       try {
@@ -442,10 +601,23 @@ async function onRequest(req, res) {
     return res.end(JSON.stringify({ ok: true, extension: ext.connected }));
   }
   const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
-  if (url.pathname === '/pair' && req.method === 'POST') {
-    if (!local || !safeEqual(req.headers['x-hc-secret'] || '', pairSecret(true))) { res.writeHead(403).end(); return; }
-    res.writeHead(200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify({ code: newCode() }));
+  if ((url.pathname === '/pair' || url.pathname === '/unlock') && req.method === 'POST') {
+    const proxy = ['forwarded', 'x-forwarded-for', 'x-real-ip', 'cf-connecting-ip', 'tailscale-funnel-request']
+      .some((h) => Object.hasOwn(req.headers, h));
+    const secret = pairSecret(false);
+    if (!local || proxy || !secret || !safeEqual(req.headers['x-hc-secret'] || '', secret)) { res.writeHead(403).end(); return; }
+    const json = (status, body) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+    if (url.pathname === '/pair') return json(200, { code: newCode() });
+    let body;
+    try { body = await readJson(req); }
+    catch { return json(400, { message: 'Invalid unlock request.' }); }
+    try {
+      const { message, error } = ext.unlock(body?.browserStopped === true);
+      return error ? json(409, { message: error }) : json(200, { message });
+    } catch (e) {
+      log('could not save unlock state', e);
+      return json(500, { message: 'Could not save the unlock state.' });
+    }
   }
   if (url.pathname !== '/mcp') { res.writeHead(404).end(); return; }
   if (!MCP_ALLOW_REMOTE && !local) { res.writeHead(403).end(); return; }
@@ -480,6 +652,7 @@ function onUpgrade(req, socket, head) {
   // Credentials arrive in the first frame (never in the URL, which browsers log). Until they check
   // out, the socket can neither receive tool calls nor replace the live connection.
   wss.handleUpgrade(req, socket, head, (ws) => {
+    ws.on('error', (e) => log('extension socket error', e.message));
     const timer = setTimeout(() => ws.close(4001, 'auth timeout'), 5000);
     ws.once('message', (raw) => {
       clearTimeout(timer);
@@ -504,7 +677,7 @@ function onUpgrade(req, socket, head) {
         writeDevices(devices);
       }
       ext.attach(ws, msg);
-      ws.send(JSON.stringify({ type: 'welcome', agentName: AGENT_NAME }));
+      ws.send(JSON.stringify({ type: 'welcome', agentName: AGENT_NAME, tabLock: ext.scope() }));
     });
   });
 }

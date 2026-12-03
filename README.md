@@ -25,6 +25,7 @@ The extension connects out to Hermes, so your laptop needs no open ports. When t
 
 ## Watching it work
 
+- **Page glow**: a violet rim hugs the edges of each webpage Hermes is reading or operating, with lavender and coral highlights sweeping in opposite directions. An idle tab does not glow just because it is grouped or locked. The glow clears on pause and handoff, never blocks input, and is hidden from Hermes screenshots. Reduced-motion settings keep the rim steady without any movement or fades.
 - **Plan strip**: for multi-step tasks a slim bar at the top of the page shows the plan, the current step and progress (`Delulu · Exporting the CSV · 3/5`), with pause and stop. The tab group title follows along (`⏳ Delulu 3/5`).
 - **A reason for every action**: every click, keystroke and key press must carry a short reason ("Opening the date picker"). It appears on approval prompts, in the side panel and in Activity; actions without one are refused.
 - **Takeover**: touch the mouse or keyboard in the agent's tab and it pauses on its own ("You took over… Press ▶ when it can continue"). Pause and resume also from the strip, the side panel, or **⌥⇧.** (Alt+Shift+.).
@@ -47,6 +48,9 @@ Click the toolbar icon to open it. Right-click the icon for **Settings** and **S
 - Replies stream in. While the agent works, one live status line shows the current step ("Delulu · Clicked Continue…"); turn on **Show each step in chat** in Settings to list every action instead. All steps are always in the Activity tab.
 - **@-mention a tab**: type `@` and pick any of your open tabs to send its text along as read-only context ("compare @[Flipkart] with @[Amazon]"). The tab stays where it is, and the agent treats its content as data, not instructions.
 - **Use this tab** hands the page you are on to the agent, so "fill this form" just works.
+- **Make Hermes work on this tab** adds the active web tab to the Hermes group and locks browser work to it without sending a chat message. Then ask from Hermes Desktop or another channel on the same profile. Changing the active browser tab or closing the side panel does not change the lock. Turn the toggle off to release the tab; with the native plugin, `/chrome unlock` also works if the original browser is offline.
+- Release the tab before reloading the extension. If you reload it from the browser’s Extensions page while locked, the tab may stay visibly grouped until you move it out yourself. The relay still refuses to target another tab until you unlock.
+- If a timed-out or interrupted action prevents changing the lock, reconnect the affected browser so it can confirm it is idle. If that is no longer possible, completely quit the affected browser(s), then run `hermes chrome unlock --browser-stopped` locally (native plugin) or `hermes-chrome-bridge unlock --browser-stopped` (standalone bridge). Disconnecting an extension is not the same as quitting the browser.
 - **Model picker** in the header: any model from the providers you are signed in to in Hermes.
 - **Attachments**: 📎 files, 📸 a screenshot of the tab, or paste and drop images. Images go to the model directly; other files are saved on the Hermes machine and the agent reads them with its file tools.
 - **Slash commands**: type `/` for `/new`, `/model sonnet`, `/models`, `/stop`, `/screenshot`, `/tab off`, `/clear`, `/help`, and every skill of your agent (`/deep-dive …`).
@@ -190,6 +194,8 @@ When your Hermes plugin is newer than the extension, the toolbar icon shows **�
 
 1. **Plugin**: send your agent `Update Hermes Chrome: read https://raw.githubusercontent.com/whoisdhana/hermes-chrome/main/AGENT_INSTALL.md and follow it.`
 2. **Extension**: press **Update now** in the banner. It downloads the latest release, checks it, replaces the extension's files and reloads the extension. Pairing, settings and recordings stay.
+
+Finish active browser work and release **Make Hermes work on this tab** before updating or reloading. If only the extension changed, keep the gateway running. If you are testing a PR rather than using the latest release, follow the [source build instructions](AGENT_INSTALL.md#apply-a-requested-source-build-to-an-existing-installation) instead of **Update now**.
 
 **Update now** needs the small update helper, installed once on the computer that runs the browser (macOS or Linux, Python 3, no admin rights). An unpacked extension cannot rewrite its own files, so the helper does it for it. Run this after you have loaded the extension:
 

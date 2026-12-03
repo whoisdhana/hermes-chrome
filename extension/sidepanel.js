@@ -258,7 +258,73 @@ function renderSaved() {
 }
 
 // ------------------------------------------------------------ events from background
+const tabLockButton = $('tabLock');
+let tabLockState = null, tabLockCandidate = null, candidateRevision = 0, lockWindowId = null;
+let tabLockSubmitting = false;
+
+function renderTabLock() {
+  if (!tabLockState) return;
+  const m = tabLockState, locked = m.state !== 'off';
+  tabLockButton.disabled = !m.connected || !m.supported || m.pending || tabLockSubmitting || !!m.other
+    || (!locked && !tabLockCandidate);
+  tabLockButton.setAttribute('aria-pressed', String(locked));
+  tabLockButton.title = locked ? 'Turn off to release this tab' : 'Turn on to work only on this tab';
+  $('tabWork').dataset.active = String(m.state === 'locked');
+  const label = m.error || (m.pending ? 'Updating tab lock…' : m.other ? `Locked in ${m.other}`
+    : !m.connected ? 'Not connected to Hermes' : !m.supported ? 'Update Hermes to use tab lock'
+    : m.state === 'locked' ? `Only this tab · ${m.title}` : locked ? 'Locked tab unavailable'
+    : tabLockCandidate ? (tabLockCandidate.title || tabLockCandidate.url) : 'Select a website tab');
+  $('tabLockStatus').textContent = $('tabLockStatus').title = label;
+  $('tabLockStatus').dataset.error = String(!!m.error);
+  $('useTab').disabled = locked || m.pending;
+  $('tabChip').hidden = locked;
+}
+
+async function refreshTabLockCandidate() {
+  const revision = ++candidateRevision;
+  tabLockCandidate = null;
+  renderTabLock();
+  if (lockWindowId == null) return;
+  const [tab] = await chrome.tabs.query({ windowId: lockWindowId, active: true }).catch(() => []);
+  if (revision !== candidateRevision) return;
+  if (tab && /^https?:/.test(tab.url || '')) {
+    tabLockCandidate = { tabId: tab.id, windowId: tab.windowId, url: tab.url, title: tab.title };
+  }
+  renderTabLock();
+}
+
+chrome.windows.getCurrent().then(({ id }) => { lockWindowId = id; refreshTabLockCandidate(); }).catch(() => {});
+chrome.tabs.onActivated.addListener(({ windowId }) => { if (windowId === lockWindowId) refreshTabLockCandidate(); });
+chrome.tabs.onUpdated.addListener((_, changed, tab) => {
+  if (tab.active && tab.windowId === lockWindowId && (changed.url || changed.title || changed.status === 'complete')) refreshTabLockCandidate();
+});
+
+tabLockButton.onclick = () => {
+  if (tabLockButton.disabled || !tabLockState) return;
+  const operation = tabLockState.state === 'off' ? 'acquire' : 'release';
+  // Send the identity rendered before the click. An asynchronous active-tab lookup here
+  // could bind a different page if the user switched tabs before Chrome serviced it.
+  const candidate = operation === 'acquire' ? tabLockCandidate : null;
+  tabLockSubmitting = true;
+  renderTabLock();
+  try {
+    port.postMessage({ type: 'toggle_tab_lock', operation, revision: tabLockState.revision,
+      tabId: candidate?.tabId, windowId: candidate?.windowId, url: candidate?.url });
+  } catch {
+    tabLockSubmitting = false;
+    renderTabLock();
+    $('tabLockStatus').textContent = 'Could not send the tab lock request.';
+  }
+};
+port.postMessage({ type: 'tab_lock_status' });
+
 port.onMessage.addListener((m) => {
+  if (m.type === 'tab_lock') {
+    tabLockState = m;
+    tabLockSubmitting = false;
+    renderTabLock();
+    return;
+  }
   if (m.type === 'hud') return applyHud(m.hud);
   if (m.type === 'rec') {
     teach = { state: m.recording ? 'recording' : 'review', steps: m.steps };
@@ -508,7 +574,9 @@ function submitText(text, shown = text) {
   add('user', display); record('user', display);
   const tabIds = [...new Set(mentions.filter((m) => text.includes(`@[${m.label}]`)).map((m) => m.tabId))];
   mentions = [];
-  port.postMessage({ type: 'send', text: text || 'See the attached files.', useTab: $('useTab').checked, mentions: tabIds, images, files, ...chosenModel() });
+  const useTab = $('useTab').checked && !$('useTab').disabled && !$('tabChip').hidden && tabLockState?.state === 'off';
+  port.postMessage({ type: 'send', text: text || 'See the attached files.', useTab, lockRevision: tabLockState?.revision,
+    mentions: tabIds, images, files, ...chosenModel() });
   attachments = [];
   renderAttachments();
 }
@@ -591,11 +659,17 @@ function renderUpdate(n) {
       }
       box.innerHTML = `${head} Download it, unzip it over your current extension folder, then press Reload.
         <div class="acts"><button class="primary" type="button" data-act="download">Download</button><button class="ghost" type="button" data-act="reload">Reload extension</button></div>
-        ${u?.error ? `<div class="upd-msg">The update helper could not be used: ${esc(u.error)}</div>` : ''}
+        <div class="upd-msg"${u?.error ? '' : ' hidden'}>${u?.error ? `The update helper could not be used: ${esc(u.error)}` : ''}</div>
         <div class="setup">One-click updates from now on: run this once in Terminal on this computer.
           <div class="cmd"><code>${esc(u?.setup || '')}</code><button class="ghost" type="button" data-act="copy">Copy</button></div></div>`;
       box.querySelector('[data-act=download]').onclick = () => chrome.tabs.create({ url: n.url });
-      box.querySelector('[data-act=reload]').onclick = () => chrome.runtime.reload();
+      box.querySelector('[data-act=reload]').onclick = async () => {
+        const r = await chrome.runtime.sendMessage({ popup: 'reloadExtension' }).catch((e) => ({ error: e.message }));
+        if (r?.ok) return;
+        const msg = box.querySelector('.upd-msg');
+        msg.textContent = r?.error || 'Could not reload the extension.';
+        msg.hidden = false;
+      };
       const copy = box.querySelector('[data-act=copy]');
       copy.onclick = () => navigator.clipboard.writeText(u?.setup || '').then(() => { copy.textContent = 'Copied'; },
         () => { getSelection().selectAllChildren(box.querySelector('.cmd code')); copy.textContent = 'Press ⌘C'; });

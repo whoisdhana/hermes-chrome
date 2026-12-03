@@ -19,6 +19,7 @@ from .tools import TOOLS, make_handler
 HELP = """/chrome_pair      new pairing code for the Hermes Chrome extension (5 minutes, one use)
 /chrome pair      same
 /chrome status    is a browser connected?
+/chrome unlock    release a tab lock, including when its browser is offline
 /chrome devices   paired browsers (online or offline, last seen)
 /chrome rename <name or id> to <new name>   rename a browser
 /chrome prune [days]   forget browsers not seen for that many days (default 30)
@@ -158,7 +159,7 @@ def register(ctx):
 
     ctx.register_hook("pre_llm_call", hint)
     ctx.register_command("chrome", lambda raw: command(hub, raw), description="Pair and manage the Hermes Chrome extension",
-                         args_hint="[pair|status|devices|revoke <name>]")
+                         args_hint="[pair|status|unlock|devices|revoke <name>]")
     # No arguments, so it can appear in Telegram's / menu (shown there as /chrome_pair). Hyphenated on
     # purpose: the gateway maps /chrome_pair to chrome-pair before looking up plugin commands.
     ctx.register_command("chrome-pair", lambda raw: command(hub, "pair"), description="Pairing code for the Hermes Chrome extension")
@@ -168,12 +169,15 @@ def register(ctx):
             telegram_note.resume(ctx.state)
     threading.Thread(target=chat_bound(home, _resume_deletes) if routed else _resume_deletes, daemon=True).start()
     ctx.register_cli_command("chrome", "Pair and manage the Hermes Chrome extension", setup_fn=_setup_cli,
-                             handler_fn=lambda args: print(command(hub, " ".join([args.action, *args.rest]), cli=True)))
+                             handler_fn=lambda args: print(command(hub, " ".join([args.action, *args.rest]), cli=True,
+                                                                   browser_stopped=getattr(args, "browser_stopped", False))))
     ctx.register_skill("browser", Path(__file__).parent / "skill")
 
 
 def _setup_cli(parser):
-    parser.add_argument("action", nargs="?", default="help", choices=["pair", "status", "devices", "revoke", "help"])
+    parser.add_argument("action", nargs="?", default="help", choices=["pair", "status", "unlock", "devices", "revoke", "help"])
+    parser.add_argument("--browser-stopped", action="store_true",
+                        help="With unlock: recover unconfirmed work only after completely quitting the affected browsers")
     parser.add_argument("rest", nargs="*")
 
 
@@ -186,9 +190,11 @@ def _ago(ts: float) -> str:
     return "just now"
 
 
-def command(hub: Hub, raw: str, cli: bool = False) -> str:
+def command(hub: Hub, raw: str, cli: bool = False, browser_stopped: bool = False) -> str:
     action, _, arg = (raw or "").strip().partition(" ")
     action = action or "help"
+    if browser_stopped and (not cli or action != "unlock"):
+        return "Usage: hermes chrome unlock --browser-stopped"
     if action == "pair":
         if cli and hub.owner:
             return ("No running Hermes gateway is holding the browser port for this profile, so nothing would stay online "
@@ -202,6 +208,10 @@ def command(hub: Hub, raw: str, cli: bool = False) -> str:
             return f"Pairing code sent. It works once and the message deletes itself in {CODE_TTL // 60} minutes."
         return (f"Pairing code (one use, valid {CODE_TTL // 60} minutes):\n\n{code}\n\n"
                 "Paste it into the Hermes Chrome extension: right-click the icon → Settings → Pair.")
+    if action == "unlock":
+        if arg.strip():
+            return "Usage: /chrome unlock"
+        return hub.unlock(browser_stopped=browser_stopped)
     if action == "status":
         st = hub.status()
         if st.get("connected"):

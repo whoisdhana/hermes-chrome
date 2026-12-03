@@ -55,11 +55,15 @@ async function renderUpdateNote() {
     };
     return;
   }
-  box.innerHTML = `${head} <a href="${n.url}" target="_blank" rel="noopener">Download</a>, unzip it over this extension's folder, then <a href="#" id="reloadExt">reload</a>.
+  box.innerHTML = `${head} <a href="${n.url}" target="_blank" rel="noopener">Download</a>, unzip it over this extension's folder, then <a href="#" id="reloadExt">reload</a>. <span id="updateMsg"></span>
     <div class="setupLine">One-click updates from now on: run this once in Terminal on this computer.
       <div class="row"><code id="setupCmd"></code><button id="copySetup" class="quiet" type="button">Copy</button></div></div>`;
   el('setupCmd').textContent = u?.setup || '';
-  el('reloadExt').addEventListener('click', (e) => { e.preventDefault(); chrome.runtime.reload(); });
+  el('reloadExt').addEventListener('click', async (e) => {
+    e.preventDefault();
+    const r = await chrome.runtime.sendMessage({ popup: 'reloadExtension' }).catch((err) => ({ error: err.message }));
+    if (!r?.ok) el('updateMsg').textContent = r?.error || 'Could not reload the extension.';
+  });
   el('copySetup').onclick = () => navigator.clipboard.writeText(u?.setup || '').then(() => { el('copySetup').textContent = 'Copied'; },
     () => { getSelection().selectAllChildren(el('setupCmd')); el('copySetup').textContent = 'Press ⌘C'; });
 }

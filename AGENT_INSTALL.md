@@ -10,7 +10,16 @@ If you run as a named profile (not the default one), put `-p <your profile>` rig
 - **You and the browser can be on different computers.** The browser only has to reach this machine (step 3).
 - **Only you get the browser.** Other profiles on this machine stay without it unless the user asks each of them to install it too.
 
-**Updating?** If Hermes Chrome is already installed and the user asked to update it: do step 1 (it updates the plugin), skip steps 2 to 4 (their settings stay), do step 5, and send the **update checklist** instead of the install checklist. Then do step 6 if the update helper is not installed yet. Report the old and new version (`hermes plugins list` before and after).
+**Updating an official release?** Update only the components that changed. For a plugin update, do step 1, then reload the plugin as described in step 5. Skip steps 2 to 4: pairing and settings stay. For an extension update, use the **update checklist**. An extension-only update needs no Hermes gateway restart. Report the plugin and extension versions separately.
+
+**Installing a specific PR or local build?** Use the exact revision the user requested, not the latest-release ZIP, `hermes plugins update`, or **Update now**. Those fetch the published release and may replace the preview. A preview can share the release's version number and show no update banner. For single-tab locking, the relay (native plugin or standalone bridge) and extension must both support it. The animated activity glow runs in the extension.
+
+### Apply a requested source build to an existing installation
+
+1. Confirm the revision, the active Hermes profile, and the exact unpacked Hermes Chrome directory used by the paired browser. If the relay also needs an update, point it at the requested source revision. Do not re-pair, change settings or switch release channels silently.
+2. Let any browser work finish and turn off **Make Hermes work on this tab** before reloading. Back up the current unpacked files. Copy the requested build's `extension/` contents to the existing loaded directory and verify that they match the requested revision. Do not load a second copy.
+3. On `chrome://extensions`, press **Reload** on the existing Hermes Chrome card. If you cannot reload the browser extension yourself, ask the user to do just this step. Keep the browser running. Restart Hermes only if the relay code changed and the restart will not interrupt an active session.
+4. Recheck the browser connection and do the feature smoke test below. Distinguish files copied on disk from code actually loaded in Chrome; a green connection badge alone does not prove the new build loaded.
 
 ## 1. Install or update the plugin
 
@@ -62,27 +71,21 @@ grep -cE '^API_SERVER_(ENABLED|KEY)=' "$(hermes config env-path)"
 
 `2` means it is already on. Otherwise **do not turn it on yourself**: ask the user "Do you also want to chat with me from Chrome's side panel? (yes/no)" and wait. Only after an explicit yes, add `API_SERVER_ENABLED=true` and `API_SERVER_KEY=<a new random 32-byte hex string>` to that `.env` file without showing the key in chat. No answer or no: skip it. Browser control from chat apps works without it.
 
-## 5. Restart, then pair
+## 5. Load the plugin and pair if needed
 
-Plugins load when a Hermes process starts, so the plugin is not active in this conversation yet. Check how you are running:
+Plugins load when a Hermes process starts. For a new install or a changed plugin, check how you are running. Skip this part for an extension-only update:
 
 ```bash
 hermes gateway status
 ```
 
-- **Gateway running** (Telegram, Discord and so on): send the user the checklist below first, then restart in the background so your message gets out. If that is not possible here, ask the user to send `/restart` instead.
-
-  If this gateway serves several profiles (`multiplex_profiles: true` in the main `config.yaml`), the restart interrupts every agent on it for a minute or two. Say so and wait for the user's yes before restarting.
-
-  ```bash
-  nohup sh -c 'sleep 15; hermes gateway restart' >/dev/null 2>&1 &
-  ```
+- **Gateway running** (Telegram, Discord and so on): send the checklist below. Arrange the restart once the gateway is idle; if it refuses because a session is active, do not force it. If the gateway serves several profiles (`multiplex_profiles: true` in the main `config.yaml`), a restart interrupts all of them. Explain that and wait for the user's approval before restarting.
 
 - **No gateway** (the user is talking to you in `hermes chat` in a terminal): tell the user to quit this chat (`/exit`) and run `hermes chat` again. `/new` is not enough. Then send the checklist.
 
 ### Checklist to send the user (fill in the bits in brackets)
 
-> Hermes Chrome is installed. [Gateway: I'm restarting to load it, give me a minute. | Terminal chat: quit this chat with /exit and run `hermes chat` again to load it.]
+> Hermes Chrome is installed. [Gateway: reload the gateway once it is idle to activate the plugin. | Terminal chat: quit this chat with /exit and run `hermes chat` again to load it.]
 >
 > 1. Download the extension: https://github.com/whoisdhana/hermes-chrome/releases/latest/download/hermes-chrome-extension.zip and unzip it.
 > 2. In Chrome open `chrome://extensions`, turn on **Developer mode** (top right), click **Load unpacked** and pick the unzipped folder.
@@ -94,16 +97,16 @@ hermes gateway status
 
 ### Update checklist to send the user
 
-> Hermes Chrome is updated from [old version] to [new version]. [Gateway: I'm restarting to load it, give me a minute. | Terminal chat: quit this chat with /exit and run `hermes chat` again.]
+> [If the plugin changed: Hermes Chrome's plugin was updated from [old version] to [new version]. Restart the gateway or start a new terminal chat when it is safe.]
 >
-> Now update the extension: open the Hermes Chrome side panel and press **Update now** in the update banner. It updates and reloads itself.
+> Before updating or reloading the extension, finish active browser work and turn off **Make Hermes work on this tab**. For an official release, open the Hermes Chrome side panel and press **Update now** in the update banner. It updates and reloads itself.
 >
 > If the banner shows a Terminal command instead of **Update now**, update by hand this time:
 > 1. Download https://github.com/whoisdhana/hermes-chrome/releases/latest/download/hermes-chrome-extension.zip and unzip it **over your current Hermes Chrome folder** (the one you loaded in `chrome://extensions`), replacing the files.
 > 2. Press **Reload extension** in the banner (or the reload icon on its card in `chrome://extensions`).
 > 3. [Only if I run on a different computer than your browser:] For one-click updates next time, run the command from the banner once in Terminal on the computer with the browser.
 >
-> Your pairing, settings and recordings stay. If Chrome asks to approve new permissions, accept them.
+> Your pairing, settings and recordings stay. If Chrome asks for new permissions, check that they match the release notes before accepting them.
 
 ## 6. One-click updates (update helper)
 
@@ -120,11 +123,12 @@ An unpacked extension cannot replace its own files, so **Update now** in the ext
 
 Running it again is safe (it refreshes the setup); `... | bash -s -- --uninstall` removes it.
 
-## After the restart: check it took
+## After loading: check it took
 
 - `hermes plugins list` shows `hermes-chrome` as enabled, with the version you expect.
 - `hermes chrome status` (or `/chrome status` in chat) answers. Before pairing it says no browser is connected; that is correct.
 - After the user pairs, it names their browser. Tell the user in one line that it worked, and which browser you are connected to.
+- For a build with single-tab locking and the activity glow, use a disposable HTTPS page. Turn on **Make Hermes work on this tab** and check that the status shows only that tab. Ask Hermes to read the page and look for the violet edge glow while it works. The idle tab should not glow just because it is locked, and screenshots should not include the effect. Turn off the switch afterward. If reduced motion is enabled, expect a steady rim instead of moving highlights.
 
 ## If something goes wrong
 
